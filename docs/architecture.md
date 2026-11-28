@@ -139,7 +139,8 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - `Plugin` / `PluginManager` (`lib/plugin.rb`, `lib/plugin_manager.rb`, `plugins/`): Load the plugins enabled in `~/.deploy/plugins.yaml` and deliver events on one thread per plugin, so a failing plugin only warns
 - `RunLog` / `TeeOutput`: Copy the run's output to an owner-only file under `~/.deploy/logs`
 - `print_dry_run_plan`: Prints the AMIs and SSM changes a `--dry-run` would make
-- `plan_standalone_chores`: Before any change, plans each AMI build's `--resize` and `--redeploy-latest` work and stops on a problem
+- `plan_standalone_chores`: Before any change, plans each AMI build's `--resize`, `--patch-standalone` and `--redeploy-latest` work and stops on a problem
+- `patch_standalone` / `install_updates` / `reboot_standalone`: With `--patch-standalone`, after the resize and before the redeploy, run `PATCH_COMMANDS` through SSM Run Command (wait for the apt timers, refresh the lists, `unattended-upgrade`), and when the command exits `REBOOT_REQUIRED_CODE` because `/var/run/reboot-required` exists, reboot through EC2 and wait for a new `boot_id` with the CodeDeploy agent running (`READY_COMMANDS`), within `PATCH_TIMEOUT`
 - `check_deployment_group_targets` / `find_redeployments`: Ensure a CodeDeploy group reaches only its standalone instance, then pick the newest successful user-triggered deployment
 - `redeploy_and_check`: Waits for the environment's stacks, reruns the deployment without starting it twice, waits for it and checks the CodeDeploy log
 - `resize_standalone` / `restore_standalone_size`: Change a standalone instance's type for the build, then restore its type and power state. `build_ami` defers `Interrupt` during the restore, so Ctrl-C and SIGTERM cannot cut it short

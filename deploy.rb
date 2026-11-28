@@ -93,6 +93,18 @@ CODEDEPLOY_BATCH_SIZE = 25
 DEPLOYMENT_FAILURE_STATUSES = %w[Failed Stopped].freeze
 STACK_WAIT_TIMEOUT = 3600
 RESIZE_TIMEOUT = 900
+PATCH_TIMEOUT = 1800
+PATCH_POLL_ATTEMPTS = 180
+REBOOT_REQUIRED_CODE = 100
+PATCH_COMMANDS = [
+  'export DEBIAN_FRONTEND=noninteractive',
+  'systemctl start apt-daily.service apt-daily-upgrade.service || true',
+  'apt-get -o DPkg::Lock::Timeout=600 update',
+  'unattended-upgrade -v',
+  'cat /proc/sys/kernel/random/boot_id',
+  "test ! -f /var/run/reboot-required || exit #{REBOOT_REQUIRED_CODE}"
+].freeze
+READY_COMMANDS = ['cat /proc/sys/kernel/random/boot_id', 'service codedeploy-agent status >/dev/null'].freeze
 TAG_REMOVAL_CHECKS = 6
 TAG_REMOVAL_INTERVAL = 5
 RESET_PARAMETERS = %w[InstanceEnabled WorkerInstanceEnabled].freeze
@@ -1168,10 +1180,10 @@ def codedeploy_check_commands(marker)
   marker ? commands + ["tail \"$f\" | grep -qF -- #{Shellwords.escape(marker)} || exit 3"] : commands
 end
 
-def wait_for_command_invocation(ssm, command_id, instance_id)
+def wait_for_command_invocation(ssm, command_id, instance_id, max_attempts: SSM_MAX_POLL_ATTEMPTS, interval: SSM_POLL_INTERVAL)
   invocation = nil
 
-  poll_until(description: "waiting for SSM command #{command_id} on #{instance_id}", max_attempts: SSM_MAX_POLL_ATTEMPTS, interval: SSM_POLL_INTERVAL) do
+  poll_until(description: "waiting for SSM command #{command_id} on #{instance_id}", max_attempts: max_attempts, interval: interval) do
     invocation = ssm.get_command_invocation({ command_id: command_id, instance_id: instance_id })
     !SSM_PENDING_STATUSES.include?(invocation.status)
   rescue Aws::SSM::Errors::InvocationDoesNotExist
@@ -1545,6 +1557,58 @@ def resize_instance(instance_id, type, start:)
   wait_for_ssm_online(instance_id, started, deadline)
 end
 
+def run_standalone_command(ssm, instance_id, commands, comment, **wait)
+  sent = with_network_retries("sending '#{comment}' to #{instance_id}") { ssm.send_command({ instance_ids: [instance_id], document_name: 'AWS-RunShellScript', comment: comment, parameters: { commands: commands } }) }
+  wait_for_command_invocation(ssm, sent.command.command_id, instance_id, **wait)
+end
+
+def boot_id(invocation)
+  invocation.standard_output_content.to_s.lines.map(&:strip).grep(/\A\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/).last
+end
+
+def install_updates(ssm, instance_id)
+  invocation = run_standalone_command(ssm, instance_id, PATCH_COMMANDS, 'deploy.rb: install the pending updates before the AMI', max_attempts: PATCH_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+  return [boot_id(invocation), false] if invocation.status == 'Success'
+  return [boot_id(invocation), true] if invocation.response_code == REBOOT_REQUIRED_CODE
+
+  raise("Updating #{instance_id} failed (#{invocation.status}, #{invocation.response_code}): #{invocation.standard_error_content.to_s.strip.lines.last(3).join.strip}")
+end
+
+def rebooted_and_ready?(ssm, instance_id, previous_boot)
+  invocation = run_standalone_command(ssm, instance_id, READY_COMMANDS, 'deploy.rb: wait for the reboot and the CodeDeploy agent')
+  invocation.status == 'Success' && boot_id(invocation) != previous_boot
+rescue Aws::SSM::Errors::InvalidInstanceId, RuntimeError
+  false
+end
+
+def reboot_standalone(ssm, instance_id, previous_boot)
+  client = Aws::EC2::Client.new
+  started = Time.now
+  deadline = started + PATCH_TIMEOUT
+  with_network_retries("rebooting #{instance_id}", deadline: deadline) { client.reboot_instances({ instance_ids: [instance_id] }) }
+  wait_for_instance_state(client, instance_id, 'running', deadline)
+  wait_for_ssm_online(instance_id, started, deadline)
+
+  until rebooted_and_ready?(ssm, instance_id, previous_boot)
+    raise("Timed out waiting for #{instance_id} to come back from its reboot with the CodeDeploy agent running") if Time.now > deadline
+
+    sleep(AMI_POLL_INTERVAL)
+  end
+end
+
+def patch_standalone(standalone, job)
+  instance_id, name = standalone
+  ssm = Aws::SSM::Client.new
+  job.update(state: 'patching', name: name)
+  previous_boot, reboot = install_updates(ssm, instance_id)
+  return log("#{name} is up to date, no reboot needed.") unless reboot
+
+  job.update(state: 'rebooting', name: name)
+  log("#{name} needs a reboot for its updates...")
+  reboot_standalone(ssm, instance_id, previous_boot)
+  job.update(name: name)
+end
+
 def resize_standalone(standalone, job)
   instance_id, name = standalone
   job.update(state: 'resizing', name: "#{name} to #{job.resize[:to]}", resized: true)
@@ -1608,13 +1672,13 @@ rescue Aws::EC2::Errors::InvalidInstanceType => e
   {}
 end
 
-def refuse_stopped_redeploys(standalones, resizes, options)
+def refuse_stopped_redeploys(standalones, resizes, options, flag = '--redeploy-latest')
   candidates = standalones.except(*resizes.keys)
   return if candidates.empty?
 
   instances = describe_standalones(Aws::EC2::Client.new, candidates)
   stopped = candidates.values.reject { |instance_id, _name| instances[instance_id].state.name == 'running' }
-  stop_or_report(options, "--redeploy-latest needs a running instance: start #{stopped.map(&:last).join(', ')}, or add --resize") unless stopped.empty?
+  stop_or_report(options, "#{flag} needs a running instance: start #{stopped.map(&:last).join(', ')}, or add --resize") unless stopped.empty?
 end
 
 def plan_redeployments(standalones, resizes, options)
@@ -1624,13 +1688,15 @@ def plan_redeployments(standalones, resizes, options)
 end
 
 def plan_standalone_chores(standalones, options)
-  return {} unless options[:resize] || options[:'redeploy-latest']
-  return log_warn('--resize and --redeploy-latest only apply to the AMIs this run builds: nothing to do.') || {} if standalones.empty?
+  patch = options[:'patch-standalone'] == true
+  return {} unless options[:resize] || options[:'redeploy-latest'] || patch
+  return log_warn('--resize, --patch-standalone and --redeploy-latest only apply to the AMIs this run builds: nothing to do.') || {} if standalones.empty?
 
   resizes = plan_resizes(standalones, options)
+  refuse_stopped_redeploys(standalones, resizes, options, '--patch-standalone') if patch && !options[:'redeploy-latest']
   redeployments = options[:'redeploy-latest'] ? plan_redeployments(standalones, resizes, options) : {}
   config = deploy_config
-  standalones.keys.to_h { |name| [name, { resize: resizes[name], redeployment: redeployments[name], log_marker: log_marker_for(config, options[:profile], name) }] }
+  standalones.keys.to_h { |name| [name, { resize: resizes[name], patch: patch, redeployment: redeployments[name], log_marker: log_marker_for(config, options[:profile], name) }] }
 end
 
 def reset_context(cfn, options)
@@ -1707,7 +1773,7 @@ end
 def dry_run_build_step(standalone, chore)
   resize = chore[:resize]
   redeployment = chore[:redeployment]
-  "  build an AMI of #{standalone.last}#{" resized to #{resize[:to]} (then back to #{resize[:from]})" if resize}#{" after redeploying #{redeployment.deployment_id}" if redeployment}"
+  "  build an AMI of #{standalone.last}#{" resized to #{resize[:to]} (then back to #{resize[:from]})" if resize}#{' after installing its pending updates (and rebooting when they need it)' if chore[:patch]}#{" after redeploying #{redeployment.deployment_id}" if redeployment}"
 end
 
 def print_dry_run_plan(names, standalones, targets, options, chores = {})
@@ -1870,6 +1936,7 @@ end
 
 def prepare_and_create_ami(ec2, standalone, options, job)
   resize_standalone(standalone, job) if job.resize
+  patch_standalone(standalone, job) if job.patch
   redeploy_and_check(standalone, job) if job.redeployment
   instance_id, instance_name = standalone
   ami_id = create_ami(ec2, instance_id, instance_name, options.merge(ami_job: job))
@@ -2285,7 +2352,7 @@ def reset_option_error(options, names)
 end
 
 def instance_required?(options)
-  !options[:'reset-instances'] || options[:'redeploy-latest'] || options[:resize]
+  !options[:'reset-instances'] || options[:'redeploy-latest'] || options[:resize] || options[:'patch-standalone']
 end
 
 def plugin_option_error(options)
@@ -2323,6 +2390,7 @@ def parse_deploy_options(argv = ARGV)
       opts.on('--lambda_publish_version function_name', String)
       opts.on('--profile profile', String)
       opts.on('--preserve_desired_capacity')
+      opts.on('--patch-standalone', 'Install the pending updates on each standalone instance, rebooting it when they need it, before the redeploy and AMI')
       opts.on('--redeploy-latest', 'Rerun the latest successful user-triggered CodeDeploy deployment on each standalone instance before its AMI')
       opts.on('--reset-instances', 'Recreate the standalone instances first; --instance is then optional')
       opts.on('--resize instance_type', String, 'Resize the standalone instances for the redeploy and AMI, then put them back')

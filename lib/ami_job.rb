@@ -2,11 +2,12 @@
 
 # Thread-safe progress of one AMI build.
 class AmiJob
-  attr_reader :instance, :resize, :redeployment, :log_marker
+  attr_reader :instance, :resize, :patch, :redeployment, :log_marker
 
-  def initialize(instance, name, resize: nil, redeployment: nil, log_marker: nil)
+  def initialize(instance, name, resize: nil, patch: false, redeployment: nil, log_marker: nil)
     @instance = instance
     @resize = resize
+    @patch = patch
     @redeployment = redeployment
     @log_marker = log_marker
     @mutex = Mutex.new
