@@ -619,7 +619,7 @@ RSpec.describe(DeployChores) do
 
     it 'gives each job its redeployment, size and log marker' do
       allow(self).to(receive_messages(plan_resizes: {}, check_environment_stacks: nil, refuse_stopped_redeploys: nil, find_redeployments: string_keys(api: :previous)))
-      expect(plan_standalone_chores(standalones, options.merge('redeploy-latest': true))['api']).to(eq({ resize: nil, redeployment: :previous, log_marker: DEFAULT_LOG_MARKER }))
+      expect(plan_standalone_chores(standalones, options.merge('redeploy-latest': true))['api']).to(eq({ resize: nil, patch: false, redeployment: :previous, log_marker: DEFAULT_LOG_MARKER }))
     end
 
     it 'refuses to redeploy on a stopped instance' do

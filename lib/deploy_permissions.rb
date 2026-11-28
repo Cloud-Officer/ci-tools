@@ -10,6 +10,7 @@ module DeployPermissions
   LOAD_BALANCER = %w[elasticloadbalancing:DescribeTargetGroups elasticloadbalancing:DescribeTargetHealth].freeze
   REDEPLOY = %w[cloudformation:ListStacks codedeploy:BatchGetDeployments codedeploy:CreateDeployment codedeploy:GetApplicationRevision codedeploy:GetDeployment codedeploy:GetDeploymentConfig codedeploy:GetDeploymentGroup codedeploy:ListDeployments codedeploy:RegisterApplicationRevision].freeze
   RESIZE = %w[ec2:DescribeInstanceTypes ec2:ModifyInstanceAttribute ec2:StartInstances ec2:StopInstances ssm:DescribeInstanceInformation].freeze
+  PATCH = %w[ec2:DescribeInstances ec2:RebootInstances ssm:DescribeInstanceInformation ssm:GetCommandInvocation ssm:SendCommand].freeze
   LOCK = %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter].freeze
   ROLLBACK = %w[autoscaling:TerminateInstanceInAutoScalingGroup].freeze
   INSTANCE_HEALTH = %w[ssm:SendCommand ssm:GetCommandInvocation].freeze
@@ -17,7 +18,7 @@ module DeployPermissions
   USER_ARN = %r{\Aarn:[^:]+:iam::\d+:user/}
   ASSUMED_ROLE_ARN = %r{\Aarn:(?<partition>[^:]+):sts::(?<account>\d+):assumed-role/(?<role>[^/]+)/}
   SIMULATION_BATCH_SIZE = 50
-  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
+  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :PATCH, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
 
   module_function
 
@@ -45,6 +46,7 @@ module DeployPermissions
     needs = { 'building the AMIs': AMI }
     needs[:'redeploying the standalone instances'] = REDEPLOY if options[:'redeploy-latest']
     needs[:'resizing the standalone instances'] = RESIZE if options[:resize]
+    needs[:'patching the standalone instances'] = PATCH if options[:'patch-standalone']
     needs
   end
 

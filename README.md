@@ -143,6 +143,7 @@ options
         --lambda_publish_version function_name
         --profile profile
         --preserve_desired_capacity
+        --patch-standalone           Install the pending updates on each standalone instance, rebooting it when they need it, before the redeploy and AMI
         --redeploy-latest            Rerun the latest successful user-triggered CodeDeploy deployment on each standalone instance before its AMI
         --reset-instances            Recreate the standalone instances first; --instance is then optional
         --resize instance_type       Resize the standalone instances for the redeploy and AMI, then put them back
@@ -187,6 +188,9 @@ deploy.rb --profile dev --environment rc --reset-instances
 
 # recreate the standalone instances, redeploy on them, then build and deploy their AMIs
 deploy.rb --profile dev --environment rc --instance api,grpc --reset-instances --redeploy-latest
+
+# install the pending updates on the standalone instances, redeploy and validate on the patched OS, then build and deploy their AMIs
+deploy.rb --profile dev --environment rc --instance api,worker --patch-standalone --redeploy-latest
 ```
 
 Profiles can sign in with access keys or with AWS SSO. When an SSO session has expired, the run signs in again with `aws sso login --profile <profile>` if it has a terminal, and otherwise stops with that command.
@@ -198,6 +202,8 @@ Before changing anything, a run checks the profile's credentials and simulates t
 The deploy role needs `iam:SimulatePrincipalPolicy`, `codedeploy:ListDeployments`, `codedeploy:ListDeploymentInstances`, `ec2:DescribeSnapshots`, `ec2:DescribeTags`, `ssm:SendCommand` and `ssm:GetCommandInvocation`. AWS calls that are safe to repeat are retried through network problems and throttling. While AMIs are built, a status table shows each one's state, snapshot progress, AMI id and elapsed time. If only some AMIs fail, a terminal run asks whether to deploy the others. On failure or Ctrl-C, the run prints the command that deploys the AMIs already built. If the outcome of a stack update stays unknown because of a network failure, the SSM parameters keep their new values and the commands to restore them are printed.
 
 `--redeploy-latest` reruns the newest successful user-triggered deployment of each instance's CodeDeploy group, waits for it and checks the CodeDeploy log before the AMI. The group must reach only that standalone instance. If it also reaches other instances, a terminal run asks whether to continue, remove the matching tags from them (this needs `ec2:DeleteTags`) or cancel, and a run without a terminal stops. A stopped standalone instance needs `--resize`, which starts it.
+
+`--patch-standalone` installs the pending updates on each standalone instance with SSM Run Command before its redeploy and AMI: it waits for a running `apt-daily` or `apt-daily-upgrade` job, refreshes the package lists (waiting up to 10 minutes for the dpkg lock) and runs `unattended-upgrade`, the same security updates the standalone instances install every hour. When `/var/run/reboot-required` exists, it reboots the instance and waits, up to 30 minutes, for a new boot id with SSM online and the CodeDeploy agent running, so the AMI carries the new kernel. A failure stops that AMI before it is built, and the auto scaling group is not touched. Add `--redeploy-latest` so ValidateService checks the application on the patched OS. It needs a running instance (or `--resize`), `ec2:RebootInstances` and `ssm:DescribeInstanceInformation`.
 
 `--resize` stops each standalone instance, changes its type and starts it for the redeploy and AMI. It then restores the original type and power state, also after a failure, Ctrl-C or SIGTERM. If the restore fails, the run prints the commands to do it by hand. `--type` is unrelated: it still sets the auto scaling group instance type.
 
