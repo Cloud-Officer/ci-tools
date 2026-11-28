@@ -14,11 +14,12 @@ module DeployPermissions
   LOCK = %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter].freeze
   ROLLBACK = %w[autoscaling:TerminateInstanceInAutoScalingGroup].freeze
   INSTANCE_HEALTH = %w[ssm:SendCommand ssm:GetCommandInvocation].freeze
+  ROOT_VOLUME = %w[ec2:CreateReplaceRootVolumeTask ec2:DeleteVolume ec2:DescribeImages ec2:DescribeInstances ec2:DescribeReplaceRootVolumeTasks ec2:DescribeTags ssm:DescribeInstanceInformation].freeze
 
   USER_ARN = %r{\Aarn:[^:]+:iam::\d+:user/}
   ASSUMED_ROLE_ARN = %r{\Aarn:(?<partition>[^:]+):sts::(?<account>\d+):assumed-role/(?<role>[^/]+)/}
   SIMULATION_BATCH_SIZE = 50
-  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :PATCH, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
+  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :PATCH, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :ROOT_VOLUME, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
 
   module_function
 
@@ -27,6 +28,8 @@ module DeployPermissions
 
     needs = {}
     needs[:'holding the deploy lock'] = LOCK unless options[:'skip-lock']
+    return needs.merge(root_volume_needs(options)) if options[:'replace-root-volume']
+
     needs[:'recreating the standalone instances'] = STACK if options[:'reset-instances']
     return needs if options[:'reset-instances'] && options[:instance].nil?
 
@@ -39,6 +42,12 @@ module DeployPermissions
     needs[:'rolling back a failed rollout'] = ROLLBACK unless options[:'skip-rollback']
     needs[:'checking the new instances'] = INSTANCE_HEALTH if instance_checks
     needs[:'checking the load balancers'] = LOAD_BALANCER if load_balanced
+    needs
+  end
+
+  def root_volume_needs(options)
+    needs = { 'replacing the root volume': ROOT_VOLUME, 'redeploying the standalone instances': REDEPLOY }
+    needs[:'looking for other deploys'] = OTHER_DEPLOYS unless options[:'skip-other-deploy-check']
     needs
   end
 
