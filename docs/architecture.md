@@ -92,7 +92,7 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 ### Component Interactions
 
 - **Ruby scripts** interact with AWS services through the official AWS SDK for Ruby
-- **Ruby scripts** share `lib/cli_main.rb` (the `CliMain` module) for top-level error handling and command-line option parsing
+- **Ruby scripts** share `lib/cli_main.rb` (the `CliMain` module) for top-level error handling, line-flushed stdout (so a log piped to CloudWatch, as in the `deploy-runner` CodeBuild project, follows the run) and command-line option parsing
 - **Bash scripts** utilize external CLI tools (AWS CLI, GitHub CLI, Jira CLI) for service integration
 - **Linters script** orchestrates multiple language-specific linting tools, reading the rule sets and exclusions from the root configuration files (`.rubocop.yml`, `.hadolint.yaml`, `trivy.yaml`, `.semgrepignore`, and the rest)
 - **Windows installer** (`ssm-jump.install.bat`) provisions the `ssm-jump` and `query-db` prerequisites with `winget` and puts `ssm-jump` on the user `PATH`
