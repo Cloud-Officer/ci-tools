@@ -145,6 +145,7 @@ options
         --preserve_desired_capacity
         --patch-standalone           Install the pending updates on each standalone instance, rebooting it when they need it, before the redeploy and AMI
         --redeploy-latest            Rerun the latest successful user-triggered CodeDeploy deployment on each standalone instance before its AMI
+        --replace-root-volume        Replace the root volume of the macos standalone instance with --ami or the newest AMI of its macOS version, then redeploy
         --reset-instances            Recreate the standalone instances first; --instance is then optional
         --resize instance_type       Resize the standalone instances for the redeploy and AMI, then put them back
         --sequential_rollout
@@ -191,6 +192,9 @@ deploy.rb --profile dev --environment rc --instance api,grpc --reset-instances -
 
 # install the pending updates on the standalone instances, redeploy and validate on the patched OS, then build and deploy their AMIs
 deploy.rb --profile dev --environment rc --instance api,worker --patch-standalone --redeploy-latest
+
+# move the macOS standalone instance to the newest EC2 macOS AMI of its version, then redeploy the worker application on it
+deploy.rb --profile dev --environment beta2 --instance macos --replace-root-volume
 ```
 
 Profiles can sign in with access keys or with AWS SSO. When an SSO session has expired, the run signs in again with `aws sso login --profile <profile>` if it has a terminal, and otherwise stops with that command.
@@ -204,6 +208,8 @@ The deploy role needs `iam:SimulatePrincipalPolicy`, `codedeploy:ListDeployments
 `--redeploy-latest` reruns the newest successful user-triggered deployment of each instance's CodeDeploy group, waits for it and checks the CodeDeploy log before the AMI. The group must reach only that standalone instance. If it also reaches other instances, a terminal run asks whether to continue, remove the matching tags from them (this needs `ec2:DeleteTags`) or cancel, and a run without a terminal stops. A stopped standalone instance needs `--resize`, which starts it.
 
 `--patch-standalone` installs the pending updates on each standalone instance with SSM Run Command before its redeploy and AMI: it waits for a running `apt-daily` or `apt-daily-upgrade` job, refreshes the package lists (waiting up to 10 minutes for the dpkg lock) and runs `unattended-upgrade`, the same security updates the standalone instances install every hour. When `/var/run/reboot-required` exists, it reboots the instance and waits, up to 30 minutes, for a new boot id with SSM online and the CodeDeploy agent running, so the AMI carries the new kernel. A failure stops that AMI before it is built, and the auto scaling group is not touched. Add `--redeploy-latest` so ValidateService checks the application on the patched OS. It needs a running instance (or `--resize`), `ec2:RebootInstances` and `ssm:DescribeInstanceInformation`.
+
+`--replace-root-volume` moves the `macos-<environment>-standalone` instance to a new EC2 macOS AMI without stopping it, so it keeps its dedicated host and skips the host scrubbing a stop and start would need. It takes `--ami`, or the newest Amazon `amzn-ec2-macos-<major>.*` AMI of the macOS version the instance runs, and does nothing when the instance already runs it. Before any change it takes the lock, looks for other deploys and checks that the `worker` CodeDeploy group reaches only the Mac, like `--redeploy-latest`. It then creates a root volume replacement task that keeps the old volume, waits for SSM and for a `UserDataCompleted` tag newer than the replacement (the bootstrap reruns on the new volume), and reruns the latest successful `worker` deployment. On success it deletes the old volume. If anything fails after the swap, it puts the old volume back as the root volume, deleting the new one, and exits 2; if that fails too, it exits 3. `--skip-rollback` leaves the new volume and keeps the old one. The instance keeps the launch AMI in its stack, so stack updates do not replace it. It needs `ec2:CreateReplaceRootVolumeTask`, `ec2:DescribeReplaceRootVolumeTasks`, `ec2:DeleteVolume` and `ssm:DescribeInstanceInformation`, and cannot be combined with the AMI build options.
 
 `--resize` stops each standalone instance, changes its type and starts it for the redeploy and AMI. It then restores the original type and power state, also after a failure, Ctrl-C or SIGTERM. If the restore fails, the run prints the commands to do it by hand. `--type` is unrelated: it still sets the auto scaling group instance type.
 

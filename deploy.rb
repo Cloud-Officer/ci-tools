@@ -23,6 +23,7 @@ require 'open3'
 require 'securerandom'
 require 'shellwords'
 require 'socket'
+require 'time'
 require 'uri'
 require 'yaml'
 require_relative 'lib/ami_job'
@@ -108,6 +109,14 @@ READY_COMMANDS = ['cat /proc/sys/kernel/random/boot_id', 'service codedeploy-age
 TAG_REMOVAL_CHECKS = 6
 TAG_REMOVAL_INTERVAL = 5
 RESET_PARAMETERS = %w[InstanceEnabled WorkerInstanceEnabled].freeze
+MACOS_INSTANCE = 'macos'
+MACOS_CODEDEPLOY_APPLICATION = 'worker'
+MACOS_IMAGE_OWNER = 'amazon'
+MACOS_IMAGE_MAJOR = /\Aamzn-ec2-macos-(?<major>\d+)[.-]/
+ROOT_VOLUME_TIMEOUT = 3600
+MACOS_BOOTSTRAP_TIMEOUT = 7200
+ROOT_VOLUME_FAILURE_STATES = %w[failing failed failed-detached].freeze
+REPLACE_CONFLICTS = %i[reset-instances redeploy-latest patch-standalone resize create_ami_only type lambda_publish_version].freeze
 NO_STACK_UPDATES = 'No updates are to be performed'
 ASG_BASELINE_TAG = 'deploy-rb:rollout-baseline'
 ASG_BASELINE_FORMAT = /\Adesired=(?<desired>\d+),max=(?<max>\d+)\z/
@@ -1609,6 +1618,142 @@ def patch_standalone(standalone, job)
   job.update(name: name)
 end
 
+def describe_instance(client, instance_id)
+  response = with_network_retries("describing #{instance_id}") { client.describe_instances({ instance_ids: [instance_id] }) }
+  response.reservations.first.instances.first
+end
+
+def latest_macos_image(client, current_image_id)
+  response = with_network_retries("describing #{current_image_id}") { client.describe_images({ image_ids: [current_image_id] }) }
+  current = response.images.first
+  major = current&.name.to_s[MACOS_IMAGE_MAJOR, :major]
+  raise(PreflightError, "Cannot tell the macOS version of #{current_image_id} (#{current&.name || 'not found'}): pass --ami") if major.nil?
+
+  filters = [{ name: 'name', values: ["amzn-ec2-macos-#{major}.*"] }, { name: 'architecture', values: [current.architecture] }, { name: 'state', values: ['available'] }]
+  response = with_network_retries("listing the macOS #{major} AMIs") { client.describe_images({ owners: [MACOS_IMAGE_OWNER], filters: filters }) }
+  (response.images.max_by(&:creation_date) || current).image_id
+end
+
+def root_volume_id(instance)
+  root = instance.block_device_mappings.find { |mapping| mapping.device_name == instance.root_device_name }
+  root&.ebs&.volume_id
+end
+
+def wait_for_root_volume_task(client, task_id, deadline)
+  loop do
+    response = with_network_retries("waiting for #{task_id}", deadline: deadline) { client.describe_replace_root_volume_tasks({ replace_root_volume_task_ids: [task_id] }) }
+    task = response.replace_root_volume_tasks.first
+    return if task&.task_state == 'succeeded'
+    raise("Root volume replacement #{task_id} is #{task.task_state}") if ROOT_VOLUME_FAILURE_STATES.include?(task&.task_state)
+    raise("Timed out waiting for root volume replacement #{task_id}") if Time.now > deadline
+
+    sleep(AMI_POLL_INTERVAL)
+  end
+end
+
+def replace_root(client, instance_id, source, delete_replaced: false)
+  deadline = Time.now + ROOT_VOLUME_TIMEOUT
+  request = { instance_id: instance_id, delete_replaced_root_volume: delete_replaced, client_token: SecureRandom.uuid }.merge(source)
+  response = with_network_retries("replacing the root volume of #{instance_id}", deadline: deadline) { client.create_replace_root_volume_task(request) }
+  task = response.replace_root_volume_task
+  log("Root volume replacement #{task.replace_root_volume_task_id} started.")
+  wait_for_root_volume_task(client, task.replace_root_volume_task_id, deadline)
+end
+
+def user_data_completed_at(client, instance_id)
+  filters = [{ name: 'resource-id', values: [instance_id] }, { name: 'key', values: [USER_DATA_TAG] }]
+  response = with_network_retries("reading the #{USER_DATA_TAG} tag of #{instance_id}") { client.describe_tags({ filters: filters }) }
+  tag = response.flat_map(&:tags).first
+  Time.iso8601(tag.value) if tag
+rescue ArgumentError
+  nil
+end
+
+def wait_for_bootstrap(client, instance_id, since)
+  deadline = Time.now + MACOS_BOOTSTRAP_TIMEOUT
+  wait_for_ssm_online(instance_id, since, deadline)
+
+  loop do
+    completed = user_data_completed_at(client, instance_id)
+    return if completed && completed > since
+    raise("Timed out waiting for the bootstrap of #{instance_id} to set a new #{USER_DATA_TAG} tag") if Time.now > deadline
+
+    sleep(AMI_POLL_INTERVAL)
+  end
+end
+
+def roll_back_root_volume(client, standalone, old_volume, error)
+  instance_id, name = standalone
+  log_warn("Root volume replacement failed: #{error.message}")
+  notify(:rollback_started, error: error.message)
+
+  begin
+    started = Time.now
+    replace_root(client, instance_id, { volume_id: old_volume }, delete_replaced: true)
+    wait_for_ssm_online(instance_id, started, Time.now + ROOT_VOLUME_TIMEOUT)
+  rescue StandardError => e
+    notify(:rollback_failed, error: error.message, rollback_error: e.message)
+    raise(DeployErrors::NeedsHuman, "Root volume replacement failed (#{error.message}) and so did putting #{old_volume} back on #{name} (#{e.message}): check the instance.")
+  end
+
+  notify(:rollback_done, error: error.message)
+  raise(DeployErrors::RolledBack, "Root volume replacement failed and #{name} is back on its previous root volume #{old_volume}: #{error.message}")
+end
+
+def with_root_volume_rollback(client, standalone, old_volume, options)
+  yield
+rescue StandardError => e
+  raise if options[:'skip-rollback']
+
+  roll_back_root_volume(client, standalone, old_volume, e)
+end
+
+def delete_replaced_volume(client, volume_id)
+  with_network_retries("deleting #{volume_id}") { client.delete_volume({ volume_id: volume_id }) }
+  log("Deleted the previous root volume #{volume_id}.")
+rescue Aws::EC2::Errors::ServiceError => e
+  log_warn("Could not delete the previous root volume #{volume_id} (#{e.message}): delete it once it is no longer needed.")
+end
+
+def plan_root_volume(client, standalone, options)
+  instance_id, name = standalone
+  instance = describe_instance(client, instance_id)
+  raise(PreflightError, "#{name} is #{instance.state.name}: start it before replacing its root volume") unless instance.state.name == 'running'
+
+  old_volume = root_volume_id(instance)
+  raise(PreflightError, "#{name} has no EBS root volume to replace") if old_volume.nil?
+
+  { current: instance.image_id, image_id: requested_amis(options, [MACOS_INSTANCE])[MACOS_INSTANCE] || latest_macos_image(client, instance.image_id), old_volume: old_volume }
+end
+
+def swap_root_volume(client, standalone, plan, previous, options)
+  instance_id, name = standalone
+  log("Replacing the root volume #{plan[:old_volume]} of #{name} with #{plan[:image_id]}...")
+  started = Time.now
+  replace_root(client, instance_id, { image_id: plan[:image_id] })
+
+  with_root_volume_rollback(client, standalone, plan[:old_volume], options) do
+    log("Waiting for the bootstrap of #{name}...")
+    wait_for_bootstrap(client, instance_id, started)
+    redeploy_latest(standalone, AmiJob.new(MACOS_INSTANCE, name, redeployment: previous))
+  end
+end
+
+def replace_root_volume(options)
+  client = Aws::EC2::Client.new
+  standalone = find_standalone_instance(Aws::EC2::Resource.new, options)
+  plan = plan_root_volume(client, standalone, options)
+  return log("#{standalone.last} already runs #{plan[:image_id]}: nothing to replace.") if plan[:current] == plan[:image_id]
+
+  check_for_other_deploys([MACOS_CODEDEPLOY_APPLICATION], { MACOS_CODEDEPLOY_APPLICATION => standalone }, nil, options)
+  previous = find_redeployment({ codedeploy: Aws::CodeDeploy::Client.new, ec2: client }, MACOS_CODEDEPLOY_APPLICATION, standalone, options)
+  return log("DRY RUN: a real run would replace the root volume #{plan[:old_volume]} of #{standalone.last} (#{plan[:current]}) with #{plan[:image_id]}, wait for its bootstrap, then redeploy #{previous&.deployment_id || 'the latest deployment'}.") if dry_run?(options)
+
+  swap_root_volume(client, standalone, plan, previous, options)
+  delete_replaced_volume(client, plan[:old_volume])
+  notify(:deploy_succeeded)
+end
+
 def resize_standalone(standalone, job)
   instance_id, name = standalone
   job.update(state: 'resizing', name: "#{name} to #{job.resize[:to]}", resized: true)
@@ -1819,7 +1964,7 @@ def run_deployment(options)
     return
   end
 
-  with_deploy_lock(options) { deploy_instances(options) }
+  with_deploy_lock(options) { options[:'replace-root-volume'] ? replace_root_volume(options) : deploy_instances(options) }
 end
 
 def parse_ami_list(value)
@@ -2355,6 +2500,14 @@ def instance_required?(options)
   !options[:'reset-instances'] || options[:'redeploy-latest'] || options[:resize] || options[:'patch-standalone']
 end
 
+def replace_option_error(options, names)
+  return unless options[:'replace-root-volume']
+  return "--replace-root-volume works on --instance #{MACOS_INSTANCE} only" unless names == [MACOS_INSTANCE]
+
+  conflicts = REPLACE_CONFLICTS.select { |key| options[key] }
+  "--replace-root-volume cannot be used with --#{conflicts.join(', --')}" unless conflicts.empty?
+end
+
 def plugin_option_error(options)
   unknown = Array(options[:'disable-plugins']) - Plugins.available - ['all']
   "--disable-plugins: unknown #{unknown.join(', ')} (available: all, #{Plugins.available.join(', ')})" unless unknown.empty?
@@ -2365,7 +2518,7 @@ def instance_list_error(options, names)
   return "--ami has #{parse_ami_list(options[:ami]).length} value(s) but --instance has #{names.length}; use none to build an AMI for an instance" if options[:ami] && parse_ami_list(options[:ami]).length != names.length
   return '--type cannot be used with more than one instance' if names.length > 1 && options[:type]
 
-  reset_option_error(options, names) || plugin_option_error(options)
+  reset_option_error(options, names) || replace_option_error(options, names) || plugin_option_error(options)
 end
 
 def validate_instance_list!(options)
@@ -2392,6 +2545,7 @@ def parse_deploy_options(argv = ARGV)
       opts.on('--preserve_desired_capacity')
       opts.on('--patch-standalone', 'Install the pending updates on each standalone instance, rebooting it when they need it, before the redeploy and AMI')
       opts.on('--redeploy-latest', 'Rerun the latest successful user-triggered CodeDeploy deployment on each standalone instance before its AMI')
+      opts.on('--replace-root-volume', "Replace the root volume of the #{MACOS_INSTANCE} standalone instance with --ami or the newest AMI of its macOS version, then redeploy")
       opts.on('--reset-instances', 'Recreate the standalone instances first; --instance is then optional')
       opts.on('--resize instance_type', String, 'Resize the standalone instances for the redeploy and AMI, then put them back')
       opts.on('--sequential_rollout')
