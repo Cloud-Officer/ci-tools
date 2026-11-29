@@ -213,7 +213,7 @@ The deploy role needs `iam:SimulatePrincipalPolicy`, `codedeploy:ListDeployments
 
 `--resize` stops each standalone instance, changes its type and starts it for the redeploy and AMI. It then restores the original type and power state, also after a failure, Ctrl-C or SIGTERM. If the restore fails, the run prints the commands to do it by hand. `--type` is unrelated: it still sets the auto scaling group instance type.
 
-`--reset-instances` sets `InstanceEnabled` and `WorkerInstanceEnabled` to 0, updates the stack, sets them to 1 and updates it again, waiting for each update. A failed update restores the SSM values from before it, so a failure in the second update leaves the instances disabled, and rerunning the option recovers them. With `--instance`, it needs `--redeploy-latest` or an `--ami` for every instance, because the new instances are blank.
+`--reset-instances` sets `InstanceEnabled` and, when the stack has worker instances, `WorkerInstanceEnabled` to 0, updates the stack, sets them to 1 and updates it again, waiting for each update. A failed update restores the SSM values from before it, so a failure in the second update leaves the instances disabled, and rerunning the option recovers them. With `--instance`, it needs `--redeploy-latest` or an `--ami` for every instance, because the new instances are blank.
 
 The log marker defaults to `Validate service end.` and can be changed in `~/.deploy/config.yaml`; `false` only requires the log to exist:
 

@@ -683,10 +683,26 @@ RSpec.describe(DeployChores) do
       expect(written_values).to(be_empty)
     end
 
-    it 'stops when the stack lacks the parameters' do
-      allow(self).to(receive(:discover_cfn_stack_context).and_return(reset_ctx(['InstanceEnabled'])))
+    it 'stops when the stack has no InstanceEnabled parameter' do
+      allow(self).to(receive(:discover_cfn_stack_context).and_return(reset_ctx(['WorkerInstanceEnabled'])))
       expect { reset_standalone_instances(options) }
-        .to(raise_error(PreflightError, /no WorkerInstanceEnabled parameter/))
+        .to(raise_error(PreflightError, /no InstanceEnabled parameter/))
+    end
+
+    context 'when the stack has no worker instances' do
+      before do
+        allow(self).to(receive(:discover_cfn_stack_context).and_return(reset_ctx(['InstanceEnabled'])))
+        ssm.stub_responses(:get_parameters, { parameters: [{ name: '/beta/1/InstanceEnabled', value: '1' }] })
+      end
+
+      it 'resets InstanceEnabled only' do
+        capture_stdout { reset_standalone_instances(options) }
+        expect(requests(ssm, :put_parameter).map { |request| request[:params].values_at(:name, :value) }).to(eq([%w[/beta/1/InstanceEnabled 0], %w[/beta/1/InstanceEnabled 1]]))
+      end
+
+      it 'plans InstanceEnabled only with --dry-run' do
+        expect(capture_stdout { reset_standalone_instances(dry_options) }).to(include('would set InstanceEnabled to 0'))
+      end
     end
 
     it 'stops before writing when an SSM parameter is missing' do

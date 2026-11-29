@@ -109,6 +109,7 @@ READY_COMMANDS = ['cat /proc/sys/kernel/random/boot_id', 'service codedeploy-age
 TAG_REMOVAL_CHECKS = 6
 TAG_REMOVAL_INTERVAL = 5
 RESET_PARAMETERS = %w[InstanceEnabled WorkerInstanceEnabled].freeze
+REQUIRED_RESET_PARAMETERS = %w[InstanceEnabled].freeze
 MACOS_INSTANCE = 'macos'
 MACOS_CODEDEPLOY_APPLICATION = 'worker'
 MACOS_IMAGE_OWNER = 'amazon'
@@ -1846,9 +1847,10 @@ end
 
 def reset_context(cfn, options)
   ctx = discover_cfn_stack_context(cfn, options)
-  missing = RESET_PARAMETERS - ctx[:parameters].map(&:parameter_key)
+  keys = ctx[:parameters].map(&:parameter_key)
+  missing = REQUIRED_RESET_PARAMETERS - keys
   stop_or_report(options, "#{ctx[:stack_name]} has no #{missing.join(', ')} parameter") unless missing.empty?
-  ctx
+  ctx.merge(reset_keys: RESET_PARAMETERS & keys)
 end
 
 def write_reset_parameters(names, value)
@@ -1873,17 +1875,17 @@ def set_standalone_instances(options, value)
   cfn = Aws::CloudFormation::Client.new
   ctx = reset_context(cfn, options)
   stack_name = ctx[:stack_name]
-  snapshot = write_reset_parameters(RESET_PARAMETERS.map { |key| "#{ctx[:ssm_prefix]}/#{key}" }, value)
+  snapshot = write_reset_parameters(ctx[:reset_keys].map { |key| "#{ctx[:ssm_prefix]}/#{key}" }, value)
   mark_cfn_secrets_for_previous_value!(ctx[:parameters], ctx[:secret_parameter_keys])
-  log("Updating cloudformation stack #{stack_name} with #{RESET_PARAMETERS.join(' and ')} at #{value}...")
+  log("Updating cloudformation stack #{stack_name} with #{ctx[:reset_keys].join(' and ')} at #{value}...")
   result = with_stack_ssm_rollback(stack_name, snapshot) { apply_stack_update(cfn, stack_name, ctx[:parameters]) }
   log(result == :no_updates ? "Stack #{stack_name} already has them at #{value}." : "Update completed successfully for cloudformation stack #{stack_name}.")
 end
 
 def reset_standalone_instances(options)
   if dry_run?(options)
-    reset_context(Aws::CloudFormation::Client.new, options)
-    return log("DRY RUN: a real run would set #{RESET_PARAMETERS.join(' and ')} to 0, update the stack, then set them to 1 and update it again.")
+    keys = reset_context(Aws::CloudFormation::Client.new, options)[:reset_keys]
+    return log("DRY RUN: a real run would set #{keys.join(' and ')} to 0, update the stack, then set them to 1 and update it again.")
   end
 
   notify(:reset_disabling)
