@@ -4,6 +4,21 @@ require_relative '../lib/cli_main'
 
 RSpec.describe(CliMain) do
   describe '.run!' do
+    context 'when stdout is buffered' do
+      around do |example|
+        original = $stdout.sync
+        $stdout.sync = false
+        example.run
+      ensure
+        $stdout.sync = original
+      end
+
+      it 'flushes stdout on every write so piped logs follow the run' do
+        described_class.run! { nil }
+        expect($stdout.sync).to(be(true))
+      end
+    end
+
     it 'yields and returns the block result on success' do
       expect(described_class.run! { 42 }).to(eq(42))
     end

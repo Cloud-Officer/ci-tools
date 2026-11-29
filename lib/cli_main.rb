@@ -9,6 +9,7 @@ module CliMain
   # `rescue StandardError => e; warn(e); warn(e.full_message); exit(1)` at the
   # bottom of every script.
   def self.run!
+    $stdout.sync = true
     yield
   rescue StandardError => e
     # full_message renders one frame per line AND walks the cause chain,
