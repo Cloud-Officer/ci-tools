@@ -120,6 +120,8 @@ ROOT_VOLUME_FAILURE_STATES = %w[failing failed failed-detached].freeze
 REPLACE_CONFLICTS = %i[reset-instances redeploy-latest patch-standalone resize create_ami_only type lambda_publish_version].freeze
 NO_STACK_UPDATES = 'No updates are to be performed'
 ASG_BASELINE_TAG = 'deploy-rb:rollout-baseline'
+ASG_SUSPENDED_TAG = 'deploy-rb:suspended-processes'
+ROLLOUT_SUSPENDED_PROCESSES = %w[AlarmNotification AZRebalance].freeze
 ASG_BASELINE_FORMAT = /\Adesired=(?<desired>\d+),max=(?<max>\d+)\z/
 EC2_FILTER_VALUE_LIMIT = 200
 HEALTHCHECK_TIMEOUT = 15
@@ -823,10 +825,29 @@ end
 
 def warm_up_after_scale_up(rollout)
   wait_for_healthy_instances(rollout.elb, rollout.target_group_arn) if load_balanced_instance?(rollout.options[:instance])
+  wait_for_new_instances(rollout)
 
   log('Waiting for cache/instances to warm up...')
   sleep(WARMUP)
   check_new_instances(rollout)
+  wait_for_new_instances(rollout)
+end
+
+def ready_instance_ids(rollout, group)
+  ready = in_service_ids(group)
+  load_balanced_instance?(rollout.options[:instance]) ? ready & healthy_target_ids(rollout.elb, rollout.target_group_arn) : ready
+end
+
+def wait_for_new_instances(rollout)
+  name = rollout.asg[:name]
+  wanted = [rollout.asg[:desired_capacity], 1].max
+
+  poll_until(description: "waiting for #{wanted} healthy instance(s) of #{name} on #{rollout.ami_id}") do
+    group = describe_asg(rollout.asg_client, name)
+    ready = instance_ids_on(group, rollout.ami_id) & ready_instance_ids(rollout, group)
+    log("Waiting on new instances #{ready.size}/#{wanted}...")
+    ready.size >= wanted
+  end
 end
 
 def scale_down_after_deploy(rollout, new_capacity)
@@ -864,6 +885,41 @@ def clear_asg_baseline(asg_client, name)
   with_network_retries("clearing the rollout tag of #{name}") { asg_client.delete_tags({ tags: [asg_baseline_tag(name)] }) }
 end
 
+def suspended_by_deploy(group)
+  tag = Array(group.tags).find { |candidate| candidate.key == ASG_SUSPENDED_TAG }
+  tag.nil? ? [] : tag.value.split & ROLLOUT_SUSPENDED_PROCESSES
+end
+
+def suspend_scaling(asg_client, name)
+  group = describe_asg(asg_client, name)
+  processes = ROLLOUT_SUSPENDED_PROCESSES - Array(group.suspended_processes).map(&:process_name)
+  owned = suspended_by_deploy(group) | processes
+  return if processes.empty?
+
+  log("Suspending #{processes.join(', ')} on #{name}...")
+  tag = { resource_id: name, resource_type: 'auto-scaling-group', key: ASG_SUSPENDED_TAG, value: owned.join(' '), propagate_at_launch: false }
+  with_network_retries("recording the suspended processes of #{name}") { asg_client.create_or_update_tags({ tags: [tag] }) }
+  with_network_retries("suspending the scaling of #{name}") { asg_client.suspend_processes({ auto_scaling_group_name: name, scaling_processes: processes }) }
+end
+
+def resume_scaling(asg_client, name)
+  group = describe_asg(asg_client, name)
+  return if Array(group.tags).none? { |tag| tag.key == ASG_SUSPENDED_TAG }
+
+  processes = suspended_by_deploy(group)
+  unless processes.empty?
+    log("Resuming #{processes.join(', ')} on #{name}...")
+    with_network_retries("resuming the scaling of #{name}") { asg_client.resume_processes({ auto_scaling_group_name: name, scaling_processes: processes }) }
+  end
+  with_network_retries("clearing the suspension tag of #{name}") { asg_client.delete_tags({ tags: [asg_baseline_tag(name).merge(key: ASG_SUSPENDED_TAG)] }) }
+end
+
+def print_resume_commands(name)
+  log_warn("Autoscaling may still be suspended on #{name}. A rerun resumes it; by hand, resume only the processes listed in its #{ASG_SUSPENDED_TAG} tag, once its healthy instances are safe from scale-in:")
+  log_warn("  #{Shellwords.join(['aws', 'autoscaling', 'resume-processes', *aws_profile_arguments, '--auto-scaling-group-name', name, '--scaling-processes', *ROLLOUT_SUSPENDED_PROCESSES])}")
+  log_warn("  #{Shellwords.join(['aws', 'autoscaling', 'delete-tags', *aws_profile_arguments, '--tags', "ResourceId=#{name},ResourceType=auto-scaling-group,Key=#{ASG_SUSPENDED_TAG}"])}")
+end
+
 def print_scale_down_commands(rollout)
   asg = rollout.asg
   name = asg[:name]
@@ -873,13 +929,17 @@ def print_scale_down_commands(rollout)
   log_warn('Rerun the deploy, or once the new instances are healthy (or to give up), scale it down by hand:')
   log_warn("  #{Shellwords.join(['aws', 'autoscaling', 'update-auto-scaling-group', *aws_profile_arguments, '--auto-scaling-group-name', name, '--desired-capacity', asg[:desired_capacity].to_s, '--max-size', asg[:max_size].to_s, '--mixed-instances-policy', JSON.generate(policy)])}")
   log_warn("  #{Shellwords.join(['aws', 'autoscaling', 'delete-tags', *aws_profile_arguments, '--tags', "ResourceId=#{name},ResourceType=auto-scaling-group,Key=#{ASG_BASELINE_TAG}"])}")
+  print_resume_commands(name)
 end
 
 def scale_up_for_rollout(rollout, plan)
   asg = rollout.asg
   new_capacity = plan[:new_capacity]
   scaling_up = new_capacity > asg[:desired_capacity]
-  record_asg_baseline(rollout.asg_client, asg) if scaling_up
+  if scaling_up
+    record_asg_baseline(rollout.asg_client, asg)
+    suspend_scaling(rollout.asg_client, asg[:name])
+  end
 
   log("Increasing desired capacity from #{asg[:desired_capacity]} to #{new_capacity}...")
   update_asg_capacity(rollout.asg_client, asg[:name], base_capacity: rollout.mixed_params[:base_capacity], percent_above: 100, desired_capacity: new_capacity, max_size: plan[:new_max])
@@ -910,6 +970,7 @@ rescue StandardError, SignalException => e
   begin
     update_asg_capacity(rollout.asg_client, asg[:name], base_capacity: rollout.mixed_params[:base_capacity], percent_above: rollout.mixed_params[:percent_above], desired_capacity: asg[:desired_capacity], max_size: asg[:max_size])
     clear_asg_baseline(rollout.asg_client, asg[:name])
+    resume_scaling(rollout.asg_client, asg[:name])
   rescue StandardError => e
     log_warn("WARNING: failed to restore auto scaling group capacity - #{asg[:name]} may still be scaled up")
     log_warn(e.full_message)
@@ -2209,6 +2270,7 @@ def roll_back_after(error, targets, deploys, ssm_snapshot, mixed_params)
     roll_back_deploy(targets, deploys, ssm_snapshot, mixed_params)
   rescue StandardError => e
     notify(:rollback_failed, error: error.message, rollback_error: e.message)
+    deploys.each_value { |deploy| print_resume_commands(deploy.asg[:name]) }
     raise(DeployErrors::NeedsHuman, "Deploy failed (#{error.message}) and so did its rollback (#{e.message}): check the stack and its auto scaling groups.")
   end
 
@@ -2232,25 +2294,44 @@ def roll_back_instance(asg_client, deploy, target, mixed_params)
   asg = deploy.asg
   name = asg[:name]
   rollout = RollingDeploy.new(asg_client: asg_client, asg: asg, mixed_params: mixed_params, elb: target[:elb], target_group_arn: target[:target_group_arn], options: deploy.options, ami_id: deploy.ami_id)
+  suspend_scaling(asg_client, name)
   group = describe_asg(asg_client, name)
   failed = instance_ids_on(group, deploy.ami_id)
   replace_failed_instances(rollout, group, failed) unless failed.empty?
+  wait_for_remaining_instances(rollout, failed)
 
   log("Setting #{name} back to #{asg[:desired_capacity]} instance(s)...")
   update_asg_capacity(asg_client, name, base_capacity: mixed_params[:base_capacity], percent_above: mixed_params[:percent_above], desired_capacity: asg[:desired_capacity], max_size: asg[:max_size])
   wait_for_asg_instance_count(asg_client, name, asg[:desired_capacity], direction: :down)
   wait_for_healthy_instances(target[:elb], target[:target_group_arn]) if load_balanced_instance?(deploy.options[:instance])
   clear_asg_baseline(asg_client, name)
+  resume_scaling(asg_client, name)
   log("Rolled back auto scaling group #{name}.")
 end
 
 def replace_failed_instances(rollout, group, failed)
   name = rollout.asg[:name]
-  capacity = group.desired_capacity + failed.size
+  wanted = [rollout.asg[:desired_capacity], group.desired_capacity].min
+  shortage = [wanted - (ready_instance_ids(rollout, group) - failed).size, 0].max
+  capacity = group.desired_capacity + shortage
   log_warn("Replacing the #{failed.size} instance(s) of #{name} on #{rollout.ami_id}: #{failed.join(', ')}...")
-  update_asg_capacity(rollout.asg_client, name, base_capacity: rollout.mixed_params[:base_capacity], percent_above: 100, desired_capacity: capacity, max_size: [group.max_size, capacity].max)
-  wait_for_replacements(rollout, failed, [rollout.asg[:desired_capacity], group.desired_capacity].min)
+  update_asg_capacity(rollout.asg_client, name, base_capacity: rollout.mixed_params[:base_capacity], percent_above: 100, desired_capacity: capacity, max_size: [group.max_size, capacity].max) if shortage.positive?
+  wait_for_replacements(rollout, failed, wanted)
   failed.each { |instance_id| terminate_failed_instance(rollout.asg_client, instance_id) }
+end
+
+def wait_for_remaining_instances(rollout, failed)
+  name = rollout.asg[:name]
+
+  poll_until(description: "waiting for the remaining instances of #{name} to be healthy") do
+    group = describe_asg(rollout.asg_client, name)
+    active = active_instance_ids(group) - failed
+    next true if active.size <= rollout.asg[:desired_capacity]
+
+    unready = active - ready_instance_ids(rollout, group)
+    log("Waiting on #{unready.size} unhealthy remaining instance(s)...")
+    unready.empty?
+  end
 end
 
 def healthy_target_ids(elb, target_group_arn)
@@ -2263,8 +2344,7 @@ def wait_for_replacements(rollout, failed, wanted)
 
   poll_until(description: "waiting for #{wanted} healthy instance(s) of #{name} on the previous AMI") do
     group = describe_asg(rollout.asg_client, name)
-    ready = in_service_ids(group) - failed
-    ready &= healthy_target_ids(rollout.elb, rollout.target_group_arn) if load_balanced_instance?(rollout.options[:instance])
+    ready = ready_instance_ids(rollout, group) - failed
     log("Waiting on replacement instances #{ready.size}/#{wanted}...")
     ready.size >= wanted
   end
@@ -2332,11 +2412,14 @@ def describe_asg(asg_client, name)
   groups.first
 end
 
+def active_instance_ids(group)
+  group.instances.filter_map { |instance| instance.instance_id unless TERMINATING_STATES.include?(instance.lifecycle_state) }
+end
+
 def instance_images(group)
   client = Aws::EC2::Client.new
-  active = group.instances.reject { |instance| TERMINATING_STATES.include?(instance.lifecycle_state) }
   instances =
-    active.map(&:instance_id).each_slice(EC2_FILTER_VALUE_LIMIT).flat_map do |ids|
+    active_instance_ids(group).each_slice(EC2_FILTER_VALUE_LIMIT).flat_map do |ids|
       with_network_retries("reading the AMIs of #{group.auto_scaling_group_name}") { client.describe_instances({ filters: [{ name: 'instance-id', values: ids }] }).flat_map(&:reservations).flat_map(&:instances) }
     end
   instances.to_h { |instance| [instance.instance_id, instance.image_id] }
@@ -2380,24 +2463,31 @@ def plan_instance_rollout(asg_client, deploy, factors)
   rollout_capacity_plan(asg, group, stale, factors)
 end
 
-def warn_about_stale_instances(asg_client, deploy)
+def check_stale_instances(asg_client, deploy, scaled_up:)
   name = deploy.asg[:name]
-  stale = stale_instance_ids(describe_asg(asg_client, name), deploy.ami_id)
-  log_warn("WARNING: #{name} still has #{stale.size} instance(s) on a previous AMI after the scale-down: #{stale.join(', ')}.") unless stale.empty?
+  group = describe_asg(asg_client, name)
+  stale = stale_instance_ids(group, deploy.ami_id)
+  return if stale.empty?
+
+  message = "#{name} still has #{stale.size} instance(s) on a previous AMI after the scale-down: #{stale.join(', ')}."
+  raise("No instance of #{name} runs #{deploy.ami_id}: #{message}") if scaled_up && (active_instance_ids(group) - stale).empty?
+
+  log_warn("WARNING: #{message}")
 end
 
 def roll_out_instance(asg_client, deploy, target, mixed_params, factors)
   asg = deploy.asg
   plan = plan_instance_rollout(asg_client, deploy, factors)
-  return if plan.nil?
+  return resume_scaling(asg_client, asg[:name]) if plan.nil?
 
   rollout = RollingDeploy.new(asg_client: asg_client, asg: asg, mixed_params: mixed_params, elb: target[:elb], target_group_arn: target[:target_group_arn], options: deploy.options, ami_id: deploy.ami_id)
   groups = [{ name: asg[:name], from: asg[:desired_capacity], to: plan[:new_capacity] }]
   notify(:rollout_started, groups: groups)
   scale_up_for_rollout(rollout, plan)
   run_rolling_deploy_with_capacity_rollback(rollout, plan)
+  check_stale_instances(asg_client, deploy, scaled_up: plan[:new_capacity] > asg[:desired_capacity]) unless deploy.options[:skip_scale_down]
   clear_asg_baseline(asg_client, asg[:name])
-  warn_about_stale_instances(asg_client, deploy) unless deploy.options[:skip_scale_down]
+  resume_scaling(asg_client, asg[:name])
   notify(:rollout_done, groups: groups)
 
   log("Update completed successfully for Auto scaling group #{asg[:name]}.")

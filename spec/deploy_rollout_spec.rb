@@ -182,7 +182,7 @@ RSpec.describe(DeployRollout) do
   describe '#scale_up_for_rollout' do
     let(:plan) { { new_capacity: 5, new_max: 9 } }
 
-    before { allow(self).to(receive_messages(wait_for_asg_instance_count: nil, warm_up_after_scale_up: nil)) }
+    before { allow(self).to(receive_messages(wait_for_asg_instance_count: nil, warm_up_after_scale_up: nil, suspend_scaling: nil)) }
 
     def attempt_failed_scale_up(attempt_rollout = rollout)
       capture_stdout { scale_up_for_rollout(attempt_rollout, plan) }
@@ -193,6 +193,19 @@ RSpec.describe(DeployRollout) do
     it 'records the capacity before changing it' do
       capture_stdout { scale_up_for_rollout(rollout, plan) }
       expect(asg_client.api_requests.map { |request| request[:operation_name] }).to(eq(%i[create_or_update_tags update_auto_scaling_group]))
+    end
+
+    it 'suspends autoscaling before changing the capacity' do
+      order = []
+      allow(self).to(receive(:suspend_scaling) { order << :suspended })
+      allow(self).to(receive(:update_asg_capacity) { order << :scaled })
+      capture_stdout { scale_up_for_rollout(rollout, plan) }
+      expect(order).to(eq(%i[suspended scaled]))
+    end
+
+    it 'leaves autoscaling alone without extra capacity' do
+      capture_stdout { scale_up_for_rollout(rollout, { new_capacity: 2, new_max: nil }) }
+      expect(self).not_to(have_received(:suspend_scaling))
     end
 
     it 'scales up fully on demand' do
@@ -266,6 +279,10 @@ RSpec.describe(DeployRollout) do
       expect(printed).to(include('OnDemandPercentageAboveBaseCapacity\\":50'))
     end
 
+    it 'shows how to resume autoscaling' do
+      expect(printed).to(include('resume-processes').and(include("Key\\=#{ASG_SUSPENDED_TAG}")))
+    end
+
     it 'clears the rollout tag' do
       expect(printed).to(include('delete-tags'))
     end
@@ -275,7 +292,7 @@ RSpec.describe(DeployRollout) do
     let(:plan) { { new_capacity: 5, new_max: 9 } }
 
     before do
-      allow(self).to(receive_messages(plan_instance_rollout: plan, scale_up_for_rollout: nil, run_rolling_deploy_with_capacity_rollback: nil, warn_about_stale_instances: nil))
+      allow(self).to(receive_messages(plan_instance_rollout: plan, scale_up_for_rollout: nil, run_rolling_deploy_with_capacity_rollback: nil, check_stale_instances: nil, resume_scaling: nil))
     end
 
     def roll_out(options = {})
@@ -286,6 +303,17 @@ RSpec.describe(DeployRollout) do
       allow(self).to(receive(:plan_instance_rollout).and_return(nil))
       roll_out
       expect(self).not_to(have_received(:scale_up_for_rollout))
+    end
+
+    it 'resumes what an interrupted run left suspended' do
+      allow(self).to(receive(:plan_instance_rollout).and_return(nil))
+      roll_out
+      expect(self).to(have_received(:resume_scaling).with(asg_client, 'asg-api'))
+    end
+
+    it 'resumes autoscaling after a finished rollout' do
+      roll_out
+      expect(self).to(have_received(:resume_scaling).with(asg_client, 'asg-api'))
     end
 
     it 'clears the recorded capacity after a finished rollout' do
@@ -307,6 +335,10 @@ RSpec.describe(DeployRollout) do
         expect(requests(asg_client, :delete_tags)).to(be_empty)
       end
 
+      it 'keeps autoscaling suspended for the rollback' do
+        expect(self).not_to(have_received(:resume_scaling))
+      end
+
       it 'does not start the scale-down' do
         expect(self).not_to(have_received(:run_rolling_deploy_with_capacity_rollback))
       end
@@ -314,33 +346,179 @@ RSpec.describe(DeployRollout) do
 
     it 'looks for instances left behind' do
       roll_out
-      expect(self).to(have_received(:warn_about_stale_instances))
+      expect(self).to(have_received(:check_stale_instances).with(asg_client, deploy, scaled_up: true))
     end
 
     it 'expects old instances with --skip_scale_down' do
       roll_out(skip_scale_down: true)
-      expect(self).not_to(have_received(:warn_about_stale_instances))
+      expect(self).not_to(have_received(:check_stale_instances))
     end
   end
 
-  describe '#warn_about_stale_instances' do
-    before { stub_group('i-1') }
+  describe '#check_stale_instances' do
+    before { stub_group('i-1', 'i-2') }
 
-    it 'warns about instances left on an old AMI' do
-      ec2.stub_responses(:describe_instances, images('i-1': 'ami-old'))
-      expect { warn_about_stale_instances(asg_client, deploy) }
+    def stub_images(**by_id)
+      ec2.stub_responses(:describe_instances, images(**by_id))
+    end
+
+    it 'warns about an instance left on an old AMI' do
+      stub_images('i-1': 'ami-old', 'i-2': 'ami-new')
+      expect { check_stale_instances(asg_client, deploy, scaled_up: true) }
         .to(output(/still has 1 instance\(s\) on a previous AMI after the scale-down: i-1/).to_stderr)
     end
 
+    it 'fails when no instance runs the new AMI' do
+      stub_images('i-1': 'ami-old', 'i-2': 'ami-old')
+      expect { check_stale_instances(asg_client, deploy, scaled_up: true) }
+        .to(raise_error(/No instance of asg-api runs ami-new/))
+    end
+
+    it 'only warns when nothing was scaled up' do
+      stub_images('i-1': 'ami-old', 'i-2': 'ami-old')
+      expect { check_stale_instances(asg_client, deploy, scaled_up: false) }
+        .to(output(/WARNING/).to_stderr)
+    end
+
     it 'stays quiet when every instance is new' do
-      ec2.stub_responses(:describe_instances, images('i-1': 'ami-new'))
-      expect { warn_about_stale_instances(asg_client, deploy) }
+      stub_images('i-1': 'ami-new', 'i-2': 'ami-new')
+      expect { check_stale_instances(asg_client, deploy, scaled_up: true) }
         .not_to(output.to_stderr)
     end
   end
 
+  describe '#wait_for_new_instances' do
+    let(:elb) { Aws::ElasticLoadBalancingV2::Client.new(stub_responses: true) }
+
+    def health(**states)
+      { target_health_descriptions: states.map { |id, state| { target: { id: id.to_s }, target_health: { state: state } } } }
+    end
+
+    def wait(instance: 'api', desired: 1)
+      context = RollingDeploy.new(asg_client: asg_client, asg: asg.merge(desired_capacity: desired), elb: elb, target_group_arn: 'arn:tg', options: { instance: instance }, ami_id: 'ami-new')
+      capture_stdout { wait_for_new_instances(context) }
+    end
+
+    def stub_old_instance
+      stub_group('i-old')
+      ec2.stub_responses(:describe_instances, images('i-old': 'ami-old'))
+    end
+
+    it 'does not accept a group whose new instances were all removed' do
+      stub_const('MAX_POLL_ATTEMPTS', 2)
+      stub_old_instance
+      elb.stub_responses(:describe_target_health, health('i-old': 'healthy'))
+      expect { wait }
+        .to(raise_error(/Timed out waiting for 1 healthy instance\(s\) of asg-api on ami-new/))
+    end
+
+    it 'waits until the new instances are healthy targets' do
+      stub_group('i-old', 'i-new')
+      ec2.stub_responses(:describe_instances, images('i-old': 'ami-old', 'i-new': 'ami-new'))
+      elb.stub_responses(:describe_target_health, [health('i-old': 'healthy', 'i-new': 'initial'), health('i-old': 'healthy', 'i-new': 'healthy')])
+      wait
+      expect(elb.api_requests.size).to(eq(2))
+    end
+
+    it 'wants as many as the group keeps' do
+      stub_const('MAX_POLL_ATTEMPTS', 1)
+      stub_group('i-new')
+      ec2.stub_responses(:describe_instances, images('i-new': 'ami-new'))
+      expect { wait(instance: 'worker', desired: 2) }
+        .to(raise_error(/Timed out waiting for 2/))
+    end
+
+    it 'asks for at least one' do
+      stub_const('MAX_POLL_ATTEMPTS', 1)
+      stub_group
+      ec2.stub_responses(:describe_instances, images)
+      expect { wait(instance: 'worker', desired: 0) }
+        .to(raise_error(/Timed out waiting for 1/))
+    end
+  end
+
+  describe 'suspended processes' do
+    def suspension_tag(value = 'AlarmNotification AZRebalance')
+      baseline_tag(value).merge(key: ASG_SUSPENDED_TAG)
+    end
+
+    def stub_suspension(tags: [], suspended: [])
+      data = group_data(['i-1'], tags: tags)
+      data[:auto_scaling_groups].first[:suspended_processes] = suspended.map { |name| { process_name: name } }
+      asg_client.stub_responses(:describe_auto_scaling_groups, data)
+    end
+
+    def operations
+      asg_client.api_requests.map { |request| request[:operation_name] } - [:describe_auto_scaling_groups]
+    end
+
+    def params(operation)
+      requests(asg_client, operation).first[:params]
+    end
+
+    def suspend
+      capture_stdout { suspend_scaling(asg_client, 'asg-api') }
+    end
+
+    def resume
+      capture_stdout { resume_scaling(asg_client, 'asg-api') }
+    end
+
+    it 'records the processes before suspending them' do
+      stub_suspension
+      suspend
+      expect(operations).to(eq(%i[create_or_update_tags suspend_processes]))
+    end
+
+    it 'suspends the alarms and the zone rebalancing' do
+      stub_suspension
+      suspend
+      expect(params(:suspend_processes)[:scaling_processes]).to(eq(%w[AlarmNotification AZRebalance]))
+    end
+
+    it 'does not take over a process suspended by someone else' do
+      stub_suspension(suspended: %w[AlarmNotification])
+      suspend
+      expect(params(:create_or_update_tags)[:tags].first[:value]).to(eq('AZRebalance'))
+    end
+
+    it 'keeps the record of an interrupted run' do
+      stub_suspension(tags: [suspension_tag('AlarmNotification')], suspended: %w[AlarmNotification])
+      suspend
+      expect(params(:create_or_update_tags)[:tags].first[:value]).to(eq('AlarmNotification AZRebalance'))
+    end
+
+    it 'does nothing when everything is already suspended' do
+      stub_suspension(suspended: %w[AlarmNotification AZRebalance])
+      suspend
+      expect(operations).to(be_empty)
+    end
+
+    it 'resumes only what the deploy suspended, then clears the record', :aggregate_failures do
+      stub_suspension(tags: [suspension_tag('AZRebalance')], suspended: %w[AlarmNotification AZRebalance])
+      resume
+      expect(operations).to(eq(%i[resume_processes delete_tags]))
+      expect(params(:resume_processes)[:scaling_processes]).to(eq(%w[AZRebalance]))
+    end
+
+    it 'resumes nothing without a record' do
+      stub_suspension(suspended: %w[AlarmNotification])
+      resume
+      expect(operations).to(be_empty)
+    end
+
+    it 'never resumes every process on an unknown record' do
+      stub_suspension(tags: [suspension_tag('Launch')])
+      resume
+      expect(operations).to(eq([:delete_tags]))
+    end
+  end
+
   describe '#run_rolling_deploy_with_capacity_rollback after the scale-up' do
-    before { allow(self).to(receive(:scale_down_after_deploy).and_raise('scale-down failed')) }
+    before do
+      allow(self).to(receive(:scale_down_after_deploy).and_raise('scale-down failed'))
+      allow(self).to(receive(:resume_scaling))
+    end
 
     def attempt(attempt_rollout = rollout('skip-rollback': true))
       quietly { run_rolling_deploy_with_capacity_rollback(attempt_rollout, { new_capacity: 5, new_max: nil }) }
@@ -356,6 +534,11 @@ RSpec.describe(DeployRollout) do
     it 'clears the recorded capacity once restored with --skip-rollback' do
       attempt
       expect(requests(asg_client, :delete_tags).size).to(eq(1))
+    end
+
+    it 'resumes autoscaling once restored with --skip-rollback' do
+      attempt
+      expect(self).to(have_received(:resume_scaling).with(asg_client, 'asg-api'))
     end
 
     it 'leaves the capacity to the rollback, which must not end the old instances first' do

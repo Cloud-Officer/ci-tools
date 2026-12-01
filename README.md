@@ -227,13 +227,15 @@ profiles:
         log_marker: Application start end.
 ```
 
-After the stack update, only auto scaling groups with instances still on a previous AMI are scaled up and back down. The group's earlier capacity is kept in its `deploy-rb:rollout-baseline` tag, so rerunning the deploy finishes the rollout from that capacity, and the on-demand setting comes from the SSM parameters. A warning lists any instance still on a previous AMI after the scale-down. The deploy role needs `autoscaling:CreateOrUpdateTags` and `autoscaling:DeleteTags`.
+After the stack update, only auto scaling groups with instances still on a previous AMI are scaled up and back down. The group's earlier capacity is kept in its `deploy-rb:rollout-baseline` tag, so rerunning the deploy finishes the rollout from that capacity, and the on-demand setting comes from the SSM parameters. Before the scale-up, the run suspends the group's `AlarmNotification` and `AZRebalance` processes, so a scaling alarm cannot remove servers during the rollout or its rollback. It records what it suspended in the `deploy-rb:suspended-processes` tag and resumes only those, after the rollout or the rollback; a process suspended by someone else stays suspended. An interrupted run, a failed rollback, or a failed scale-up with `--skip-rollback` leaves them suspended and prints the commands to resume them; a rerun resumes them too.
+
+Nothing is scaled down until as many servers as the group keeps (at least one) are in service on the new AMI, and healthy behind a load balancer. After the scale-down, a warning lists any instance still on a previous AMI; if no instance is on the new one, the rollout fails. The deploy role needs `autoscaling:CreateOrUpdateTags`, `autoscaling:DeleteTags`, `autoscaling:SuspendProcesses` and `autoscaling:ResumeProcesses`.
 
 When the rollout fails after the stack update (new instances that never become healthy, a timeout, a failing instance health check or health-check URL), the run rolls back on its own:
 
 1. It puts the previous SSM values back and updates the stack, so the launch templates use the previous AMIs again
-2. In each group, it adds one replacement per instance on the failed AMI, waits until the group has its earlier number of in-service instances (healthy targets behind a load balancer) that are not on the failed AMI, then terminates the failed instances one by one, lowering the capacity with each. It never lowers the capacity first: the `OldestLaunchTemplate` termination policy would end the healthy old instances and keep the failed ones
-3. It puts the earlier capacity and on-demand setting back and clears the rollout tag
+2. In each group, it adds replacements only when too few instances on the previous AMI are left, waits until the group has its earlier number of in-service instances (healthy targets behind a load balancer) that are not on the failed AMI, then terminates the failed instances one by one, lowering the capacity with each. It never lowers the capacity first: the `OldestLaunchTemplate` termination policy would end the healthy old instances and keep the failed ones
+3. It waits for any extra instance still starting, then puts the earlier capacity and on-demand setting back, clears the rollout tag and resumes autoscaling
 
 The rollback needs `autoscaling:TerminateInstanceInAutoScalingGroup`. Ctrl-C or SIGTERM does not roll back. `--skip-rollback` keeps the earlier behaviour: a failed scale-up leaves the group scaled up and prints the commands to scale it down by hand, and a failure after the scale-up restores the capacity.
 
