@@ -61,6 +61,8 @@ RSpec.describe(DeployRollback) do
       { elb: nil, target_group_arn: nil }
     end
 
+    before { allow(self).to(receive_messages(suspend_scaling: nil, resume_scaling: nil)) }
+
     context 'with instances on the failed AMI' do
       before do
         asg_client.stub_responses(:describe_auto_scaling_groups, [group_data({ 'i-old1': 'InService', 'i-old2': 'InService', 'i-bad': 'InService' }, desired: 3), group_data({ 'i-old1': 'InService', 'i-old2': 'InService', 'i-bad': 'InService', 'i-rep': 'InService' }, desired: 4), group_data({ 'i-old1': 'InService', 'i-rep': 'InService' }, desired: 2)])
@@ -68,8 +70,13 @@ RSpec.describe(DeployRollback) do
         quietly { roll_back_instance(asg_client, deploy, target, mixed) }
       end
 
-      it 'adds one replacement per failed instance on demand before removing any' do
-        expect(requests(asg_client, :update_auto_scaling_group).first).to(include(desired_capacity: 4, max_size: 4, mixed_instances_policy: { instances_distribution: { on_demand_base_capacity: 1, on_demand_percentage_above_base_capacity: 100 } }))
+      it 'starts no replacement the oldest template would lose its place to' do
+        expect(requests(asg_client, :update_auto_scaling_group).size).to(eq(1))
+      end
+
+      it 'suspends autoscaling, then resumes it', :aggregate_failures do
+        expect(self).to(have_received(:suspend_scaling).with(asg_client, 'asg-api'))
+        expect(self).to(have_received(:resume_scaling).with(asg_client, 'asg-api'))
       end
 
       it 'terminates only the instances on the failed AMI, lowering the capacity with them' do
@@ -111,18 +118,44 @@ RSpec.describe(DeployRollback) do
   end
 
   describe '#replace_failed_instances' do
+    before { allow(self).to(receive(:wait_for_replacements)) }
+
+    def replace(states, failed, desired:, max: 4)
+      asg_client.stub_responses(:describe_auto_scaling_groups, group_data(states, desired: desired, max: max))
+      quietly { replace_failed_instances(rollout, describe_asg(asg_client, 'asg-api'), failed) }
+    end
+
+    it 'adds only the instances the group misses, on demand' do
+      replace({ 'i-old': 'InService', 'i-bad': 'InService' }, %w[i-bad], desired: 2)
+      expect(requests(asg_client, :update_auto_scaling_group).first).to(include(desired_capacity: 3, mixed_instances_policy: { instances_distribution: { on_demand_base_capacity: 1, on_demand_percentage_above_base_capacity: 100 } }))
+    end
+
     it 'grows max size when the replacements need it' do
-      allow(self).to(receive(:wait_for_replacements))
-      group = Aws::AutoScaling::Types::AutoScalingGroup.new(desired_capacity: 4, max_size: 4)
-      quietly { replace_failed_instances(rollout, group, %w[i-1 i-2]) }
+      replace({ 'i-1': 'InService', 'i-2': 'InService' }, %w[i-1 i-2], desired: 4)
       expect(requests(asg_client, :update_auto_scaling_group).first).to(include(desired_capacity: 6, max_size: 6))
     end
 
     it 'waits for no more healthy instances than the group had' do
-      allow(self).to(receive(:wait_for_replacements))
-      group = Aws::AutoScaling::Types::AutoScalingGroup.new(desired_capacity: 1, max_size: 4)
-      quietly { replace_failed_instances(rollout, group, %w[i-1]) }
+      replace({ 'i-1': 'InService' }, %w[i-1], desired: 1)
       expect(self).to(have_received(:wait_for_replacements).with(anything, %w[i-1], 1))
+    end
+  end
+
+  describe '#wait_for_remaining_instances' do
+    def wait(*groups)
+      asg_client.stub_responses(:describe_auto_scaling_groups, groups)
+      quietly { wait_for_remaining_instances(rollout, %w[i-bad]) }
+    end
+
+    it 'waits for the extra instances before the capacity is lowered' do
+      old = { 'i-old1': 'InService', 'i-old2': 'InService' }
+      wait(group_data(old.merge('i-extra': 'Pending'), desired: 3), group_data(old.merge('i-extra': 'InService'), desired: 3))
+      expect(asg_client.api_requests.size).to(eq(2))
+    end
+
+    it 'does not wait when nothing will be removed' do
+      wait(group_data({ 'i-old1': 'InService', 'i-old2': 'Pending', 'i-bad': 'Terminating' }, desired: 2))
+      expect(asg_client.api_requests.size).to(eq(1))
     end
   end
 

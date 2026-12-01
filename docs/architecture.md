@@ -128,10 +128,12 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - `check_for_other_deploys`: Stops when CodeDeploy is deploying to a standalone instance about to be imaged, and asks about other active deployments, pending AMIs and stacks in progress
 - `check_standalones`: For running standalone instances, waits for the `UserDataCompleted` tag and verifies the CodeDeploy log marker through SSM Run Command
 - `plan_instance_rollout` / `stale_instance_ids`: Compare each ASG instance's AMI with the new one, so only groups still on an old AMI are scaled
+- `suspend_scaling` / `resume_scaling`: Suspend `AlarmNotification` and `AZRebalance` for the rollout and its rollback, record what was suspended in the `deploy-rb:suspended-processes` tag, and resume only that
+- `wait_for_new_instances` / `check_stale_instances`: Before a scale-down, require enough ready instances on the new AMI; after it, warn about instances on a previous AMI and fail when none is on the new one
 - `scale_up_for_rollout` / `print_scale_down_commands`: Scale up from the recorded baseline; with `--skip-rollback`, a failure leaves the group scaled up with manual commands
 - `check_new_instances` / `run_instance_healthcheck`: After the warm-up, run the profile's `instance_healthchecks` command with SSM Run Command on the in-service instances on the new AMI, retried until it exits 0 or `healthcheck_retries.give_up_after`
 - `with_rollout_rollback` / `roll_back_after` / `roll_back_deploy`: On any failure after the stack update, restore the SSM snapshot (failing on error), update the stack again, and roll every group back; the outcome raises `DeployErrors::RolledBack` or, when the rollback fails, `DeployErrors::NeedsHuman` (`lib/deploy_errors.rb`)
-- `roll_back_instance` / `replace_failed_instances` / `wait_for_replacements`: Add one replacement per instance on the failed AMI, wait for the earlier number of in-service (and, behind a load balancer, healthy) instances not on it, terminate the failed ones with `should_decrement_desired_capacity`, then restore the baseline capacity, on-demand setting and rollout tag. Lowering the capacity first would let the `OldestLaunchTemplate` termination policy end the healthy old instances
+- `roll_back_instance` / `replace_failed_instances` / `wait_for_replacements`: Add replacements only when too few instances on the previous AMI are ready, wait for the earlier number of in-service (and, behind a load balancer, healthy) instances not on it, terminate the failed ones with `should_decrement_desired_capacity`, wait for any extra instance still starting (`wait_for_remaining_instances`), then restore the baseline capacity, on-demand setting and rollout tag, and resume autoscaling. Lowering the capacity first would let the `OldestLaunchTemplate` termination policy end the healthy old instances
 - `update_stack_or_escalate`: Turns a stack update whose outcome a network failure left unknown into `DeployErrors::NeedsHuman`
 - `run_healthchecks`: Retries the configured URLs with `curl` for a limited time; a URL that keeps failing raises (and rolls back) unless `--skip-rollback`, which only warns
 - `interactive?`: False without a terminal or with `--non-interactive`, so every question fails closed
@@ -536,12 +538,12 @@ All SOUP data is managed in [.soup.json](../.soup.json). The `soup.md` file is a
 
 **Implementation:**
 
-1. Skip the ASG if every instance already runs the new AMI and no earlier rollout is unfinished. Otherwise record its capacity in the `deploy-rb:rollout-baseline` tag
+1. Skip the ASG if every instance already runs the new AMI and no earlier rollout is unfinished. Otherwise record its capacity in the `deploy-rb:rollout-baseline` tag and suspend `AlarmNotification` and `AZRebalance`
 2. Scale up ASG to double capacity plus buffer (configurable for production). If this or the next two steps fail or are interrupted, leave it scaled up and print the manual scale-down commands
-3. Wait for new instances to become healthy in target group
-4. Allow a fixed 60 s warm-up period (`WARMUP`) for caches
+3. Wait for every target to be healthy, and for at least the original count of instances on the new AMI to be ready
+4. Allow a fixed 60 s warm-up period (`WARMUP`) for caches, then check the new instances again
 5. Scale down to original capacity
-6. Wait until only the original count of instances is left outside the terminating states
+6. Wait until only the original count of instances is left outside the terminating states, then resume autoscaling
 
 **Parameters:**
 

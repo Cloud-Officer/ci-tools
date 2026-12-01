@@ -1220,7 +1220,12 @@ RSpec.describe(Deploy) do
   describe '#warm_up_after_scale_up' do
     let(:elb) { Aws::ElasticLoadBalancingV2::Client.new(stub_responses: true) }
 
-    before { allow(self).to(receive(:sleep)) }
+    before { allow(self).to(receive_messages(sleep: nil, wait_for_new_instances: nil)) }
+
+    it 'checks the new instances before and after the warm-up' do
+      warm_up_after_scale_up(build_rollout(nil, nil, nil, { instance: 'worker' }))
+      expect(self).to(have_received(:wait_for_new_instances).twice)
+    end
 
     context 'with grpc instance' do
       before { elb.stub_responses(:describe_target_health, { target_health_descriptions: [{ target: { id: 'i-1' }, target_health: { state: 'healthy' } }] }) }
@@ -1424,7 +1429,9 @@ RSpec.describe(Deploy) do
             deploy_config: {},
             record_asg_baseline: nil,
             clear_asg_baseline: nil,
-            warn_about_stale_instances: nil,
+            check_stale_instances: nil,
+            resume_scaling: nil,
+            suspend_scaling: nil,
             wait_for_asg_instance_count: nil,
             warm_up_after_scale_up: nil
           )
@@ -1497,7 +1504,7 @@ RSpec.describe(Deploy) do
         fail_rollout(nil, 'deploy blew up')
         allow(self).to(receive(:roll_back_deploy).and_raise('stack update failed'))
         expect { deploy_quietly(instance: 'api') }
-          .to(raise_error(DeployErrors::NeedsHuman, /deploy blew up.*stack update failed/).and(output.to_stderr))
+          .to(raise_error(DeployErrors::NeedsHuman, /deploy blew up.*stack update failed/).and(output(/resume-processes.*asg-api/).to_stderr))
       end
 
       it 'restores the original desired capacity with --skip-rollback and needs a human', :aggregate_failures do
