@@ -117,6 +117,7 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - `capture_ssm_snapshot` / `restore_ssm_parameters`: Snapshot and rollback SSM parameters around CloudFormation updates
 - `fetch_no_echo_parameter_keys`: Reads the stack's own template summary and returns every parameter declared `NoEcho`, so the secret set is discovered rather than hand-maintained. A failed `get_template_summary` call aborts the deploy before any SSM or stack change
 - `mark_cfn_secrets_for_previous_value!`: Flags those parameters, unioned with the `CFN_KNOWN_SECRET_PARAMETERS` backstop, plus any parameter whose value is the `****` mask, as `use_previous_value` so secrets are never re-sent to CloudFormation. `describe_stacks` reports a `NoEcho` value as `****`, and resending that string would overwrite the real secret with asterisks
+- `start_early_snapshot` / `clean_up_early_snapshots`: Before a `--redeploy-latest` redeployment, start a tagged snapshot of the root volume so the AMI snapshot copies less, and delete every snapshot of that volume with the tag when the build ends. A failure only logs a warning
 - `create_ami` / `wait_for_image`: Create an AMI from the standalone instance, recover it by name if the response was lost, and poll its state and size-weighted snapshot progress
 - `with_network_retries`: Retries repeatable AWS calls through network errors, throttling and 5xx responses until a deadline
 - `AmiJob` / `AmiStatusTable`: Track each AMI build and show it as a live table, or as one line per change without a terminal

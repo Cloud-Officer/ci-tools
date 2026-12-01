@@ -106,6 +106,8 @@ PATCH_COMMANDS = [
   "test ! -f /var/run/reboot-required || exit #{REBOOT_REQUIRED_CODE}"
 ].freeze
 READY_COMMANDS = ['cat /proc/sys/kernel/random/boot_id', 'service codedeploy-agent status >/dev/null'].freeze
+EARLY_SNAPSHOT_TAG = 'deploy-rb:early-snapshot'
+EARLY_SNAPSHOT_CLEANUP_TIMEOUT = 120
 TAG_REMOVAL_CHECKS = 6
 TAG_REMOVAL_INTERVAL = 5
 RESET_PARAMETERS = %w[InstanceEnabled WorkerInstanceEnabled].freeze
@@ -2142,10 +2144,53 @@ ensure
   table&.render
 end
 
+def start_early_snapshot(client, standalone, job)
+  instance_id, name = standalone
+  volume_id = root_volume_id(describe_instance(client, instance_id))
+  raise("#{name} has no root volume") if volume_id.nil?
+
+  job.update(early_snapshot: { volume_id: volume_id })
+  tags = [{ key: EARLY_SNAPSHOT_TAG, value: name }]
+  response = client.create_snapshot({ volume_id: volume_id, description: "deploy.rb early snapshot of #{name}", tag_specifications: [{ resource_type: 'snapshot', tags: tags }] })
+  job.update(early_snapshot: { volume_id: volume_id, snapshot_id: response.snapshot_id })
+rescue StandardError => e
+  log_warn("No early snapshot of #{name} (#{e.message}): its AMI takes the usual time.")
+end
+
+def early_snapshot_ids(client, early, deadline)
+  filters = [{ name: 'volume-id', values: [early[:volume_id]] }, { name: 'tag-key', values: [EARLY_SNAPSHOT_TAG] }]
+  listed = with_network_retries("listing the early snapshots of #{early[:volume_id]}", deadline: deadline) { client.describe_snapshots({ owner_ids: ['self'], filters: filters }).flat_map(&:snapshots) }
+  [early[:snapshot_id]].compact | listed.map(&:snapshot_id)
+end
+
+def delete_early_snapshot(client, snapshot_id, deadline)
+  with_network_retries("deleting #{snapshot_id}", deadline: deadline) { client.delete_snapshot({ snapshot_id: snapshot_id }) }
+rescue Aws::EC2::Errors::InvalidSnapshotNotFound
+  nil
+rescue StandardError => e
+  command = Shellwords.join(%w[aws ec2 delete-snapshot] + aws_profile_arguments + ['--snapshot-id', snapshot_id])
+  log_warn("Could not delete the early snapshot #{snapshot_id} (#{e.message}). Delete it by hand: #{command}")
+end
+
+def clean_up_early_snapshots(ec2, job)
+  early = job.snapshot[:early_snapshot]
+  return if early.nil?
+
+  client = ec2.client
+  deadline = Time.now + EARLY_SNAPSHOT_CLEANUP_TIMEOUT
+  early_snapshot_ids(client, early, deadline).each { |snapshot_id| delete_early_snapshot(client, snapshot_id, deadline) }
+rescue StandardError => e
+  log_warn("Could not list the early snapshots of #{early[:volume_id]} (#{e.message}).")
+  delete_early_snapshot(client, early[:snapshot_id], deadline) if early[:snapshot_id]
+end
+
 def prepare_and_create_ami(ec2, standalone, options, job)
   resize_standalone(standalone, job) if job.resize
   patch_standalone(standalone, job) if job.patch
-  redeploy_and_check(standalone, job) if job.redeployment
+  if job.redeployment
+    start_early_snapshot(ec2.client, standalone, job)
+    redeploy_and_check(standalone, job)
+  end
   instance_id, instance_name = standalone
   ami_id = create_ami(ec2, instance_id, instance_name, options.merge(ami_job: job))
   job.finish(ami_id)
@@ -2159,6 +2204,7 @@ def build_ami(ec2, standalone, options, job)
     job.mark_failed(e.message)
     raise
   ensure
+    clean_up_early_snapshots(ec2, job)
     restore_standalone_size(standalone, job)
   end
 end

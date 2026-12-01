@@ -142,11 +142,11 @@ RSpec.describe(DeployPatch) do
   end
 
   describe '#prepare_and_create_ami' do
-    it 'patches after the resize and before the redeploy and the AMI' do
+    it 'patches after the resize and takes the early snapshot before the redeploy and the AMI' do
       steps = []
-      %i[resize_standalone patch_standalone redeploy_and_check create_ami].each { |step| allow(self).to(receive(step)) { steps << step } }
-      prepare_and_create_ami(nil, standalone, {}, AmiJob.new('api', standalone.last, resize: { from: 't3.small', to: 'm5.large', running: true }, patch: true, redeployment: :previous))
-      expect(steps).to(eq(%i[resize_standalone patch_standalone redeploy_and_check create_ami]))
+      %i[resize_standalone patch_standalone start_early_snapshot redeploy_and_check create_ami].each { |step| allow(self).to(receive(step)) { steps << step } }
+      prepare_and_create_ami(Aws::EC2::Resource.new(client: ec2), standalone, {}, AmiJob.new('api', standalone.last, resize: { from: 't3.small', to: 'm5.large', running: true }, patch: true, redeployment: :previous))
+      expect(steps).to(eq(%i[resize_standalone patch_standalone start_early_snapshot redeploy_and_check create_ami]))
     end
   end
 

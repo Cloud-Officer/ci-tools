@@ -588,7 +588,7 @@ RSpec.describe(DeployChores) do
     end
 
     it 'redeploys when the job has a redeployment' do
-      allow(self).to(receive(:redeploy_and_check))
+      allow(self).to(receive_messages(redeploy_and_check: nil, start_early_snapshot: nil))
       redeploying = AmiJob.new('api', standalone.last, redeployment: :previous)
       build_ami(image_builder, standalone, options, redeploying)
       expect(self).to(have_received(:redeploy_and_check).with(standalone, redeploying))
