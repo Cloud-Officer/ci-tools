@@ -2157,10 +2157,13 @@ rescue StandardError => e
   log_warn("No early snapshot of #{name} (#{e.message}): its AMI takes the usual time.")
 end
 
-def early_snapshot_ids(client, early, deadline)
-  filters = [{ name: 'volume-id', values: [early[:volume_id]] }, { name: 'tag-key', values: [EARLY_SNAPSHOT_TAG] }]
-  listed = with_network_retries("listing the early snapshots of #{early[:volume_id]}", deadline: deadline) { client.describe_snapshots({ owner_ids: ['self'], filters: filters }).flat_map(&:snapshots) }
-  [early[:snapshot_id]].compact | listed.map(&:snapshot_id)
+def tagged_snapshot_ids(client, volume_id, deadline)
+  filters = [{ name: 'volume-id', values: [volume_id] }, { name: 'tag-key', values: [EARLY_SNAPSHOT_TAG] }]
+  listed = with_network_retries("listing the early snapshots of #{volume_id}", deadline: deadline) { client.describe_snapshots({ owner_ids: ['self'], filters: filters }).flat_map(&:snapshots) }
+  listed.map(&:snapshot_id)
+rescue StandardError => e
+  log_warn("Could not list the early snapshots of #{volume_id} (#{e.message}).")
+  []
 end
 
 def delete_early_snapshot(client, snapshot_id, deadline)
@@ -2178,10 +2181,8 @@ def clean_up_early_snapshots(ec2, job)
 
   client = ec2.client
   deadline = Time.now + EARLY_SNAPSHOT_CLEANUP_TIMEOUT
-  early_snapshot_ids(client, early, deadline).each { |snapshot_id| delete_early_snapshot(client, snapshot_id, deadline) }
-rescue StandardError => e
-  log_warn("Could not list the early snapshots of #{early[:volume_id]} (#{e.message}).")
-  delete_early_snapshot(client, early[:snapshot_id], deadline) if early[:snapshot_id]
+  snapshot_ids = [early[:snapshot_id]].compact | tagged_snapshot_ids(client, early[:volume_id], deadline)
+  snapshot_ids.each { |snapshot_id| delete_early_snapshot(client, snapshot_id, deadline) }
 end
 
 def prepare_and_create_ami(ec2, standalone, options, job)
