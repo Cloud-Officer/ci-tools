@@ -175,7 +175,7 @@ find_shell_scripts() {
   find_lintable "*.sh"
 
   while IFS= read -r candidate; do
-    if head -n 1 "${candidate}" 2>/dev/null | grep -qE '^#!.*[/ ](ba|da|k)?sh([[:space:]]|$)'; then
+    if grep -qE '^#!.*[/ ](ba|da|k)?sh([[:space:]]|$)' <<< "$(head -n 1 "${candidate}" 2>/dev/null)"; then
       echo "${candidate}"
     fi
   done < <(find_lintable "*" -type f -perm -u+x ! -name "*.*")
@@ -378,7 +378,7 @@ install_flake8() {
     brew_or_apt_install flake8
   fi
 
-  if ! flake8 --version | grep -q "flake8-docstrings"; then
+  if ! grep -q "flake8-docstrings" <<< "$(flake8 --version)"; then
     install_flake8_docstrings
   fi
 }
@@ -416,8 +416,8 @@ trivy_scanners() {
   local submodule_prune=()
 
   if [ -f .cfnlintrc ] || [ -f .hadolint.yaml ] || \
-     find . -maxdepth 3 -name "*.tf" -print -quit 2>/dev/null | grep -q . || \
-     find . -maxdepth 3 -name "Dockerfile*" -print -quit 2>/dev/null | grep -q .; then
+     [[ -n "$(find . -maxdepth 3 -name "*.tf" -print -quit 2>/dev/null)" ]] || \
+     [[ -n "$(find . -maxdepth 3 -name "Dockerfile*" -print -quit 2>/dev/null)" ]]; then
     scanners="${scanners},misconfig"
   fi
 
@@ -432,7 +432,7 @@ trivy_scanners() {
                    Gemfile.lock composer.lock \
                    pom.xml build.gradle build.gradle.kts \
                    Cargo.lock Package.resolved; do
-    if find . ${submodule_prune[@]+"${submodule_prune[@]}"} -name "${lock_file}" -print -quit 2>/dev/null | grep -q .; then
+    if [[ -n "$(find . ${submodule_prune[@]+"${submodule_prune[@]}"} -name "${lock_file}" -print -quit 2>/dev/null)" ]]; then
       scanners="${scanners},vuln"
       break
     fi
