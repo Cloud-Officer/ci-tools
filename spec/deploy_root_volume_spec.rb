@@ -38,15 +38,28 @@ RSpec.describe(DeployRootVolume) do
     { image_id: id, name: name, architecture: 'arm64_mac', creation_date: created }
   end
 
-  def instance(state: 'running', image_id: 'ami-current', volume: 'vol-old')
+  def instance(state: 'running', image_id: 'ami-current', volume: 'vol-old', root_image: nil)
     mappings = volume ? [{ device_name: '/dev/sda1', ebs: { volume_id: volume } }] : []
-    { reservations: [{ instances: [{ instance_id: 'i-mac', image_id: image_id, state: { name: state }, root_device_name: '/dev/sda1', block_device_mappings: mappings }] }] }
+    tags = root_image ? [{ key: 'deploy-rb:root-image', value: root_image }] : []
+    { reservations: [{ instances: [{ instance_id: 'i-mac', image_id: image_id, architecture: 'arm64_mac', state: { name: state }, root_device_name: '/dev/sda1', block_device_mappings: mappings, tags: tags }] }] }
+  end
+
+  def mac(**)
+    data = instance(**)[:reservations].first[:instances].first
+    Aws::EC2::Types::Instance.new(**data, state: Aws::EC2::Types::InstanceState.new(**data[:state]), tags: data[:tags].map { |tag| Aws::EC2::Types::Tag.new(**tag) })
+  end
+
+  def listed_images(latest = 'ami-latest')
+    current = image('ami-current', 'amzn-ec2-macos-27.2-20261107-015850-arm64', '2026-11-08T01:49:26.000Z')
+    [current, image(latest, 'amzn-ec2-macos-27.2.1-20261114-012310-arm64'), image('ami-older', 'amzn-ec2-macos-27.0-20260918-030202-arm64', '2026-09-22T18:50:14.000Z')]
   end
 
   def stub_images(latest = 'ami-latest')
-    current = image('ami-current', 'amzn-ec2-macos-27.2-20261107-015850-arm64', '2026-11-08T01:49:26.000Z')
-    listed = [current, image(latest, 'amzn-ec2-macos-27.2.1-20261114-012310-arm64'), image('ami-older', 'amzn-ec2-macos-27.0-20260918-030202-arm64', '2026-09-22T18:50:14.000Z')]
-    ec2.stub_responses(:describe_images, [{ images: [current] }, { images: listed }])
+    ec2.stub_responses(:describe_images, { images: listed_images(latest) })
+  end
+
+  def online(at = Time.now + 60, version: '27.2.1')
+    { instance_information_list: [{ instance_id: 'i-mac', ping_status: 'Online', last_ping_date_time: at, platform_version: version }] }
   end
 
   def stub_swap(states: %w[succeeded])
@@ -54,7 +67,7 @@ RSpec.describe(DeployRootVolume) do
     ec2.stub_responses(:create_replace_root_volume_task, { replace_root_volume_task: { replace_root_volume_task_id: 'replacevol-1' } })
     ec2.stub_responses(:describe_replace_root_volume_tasks, states.map { |state| { replace_root_volume_tasks: [{ replace_root_volume_task_id: 'replacevol-1', task_state: state }] } })
     ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: (Time.now + 300).utc.iso8601, resource_id: 'i-mac' }] })
-    ssm.stub_responses(:describe_instance_information, { instance_information_list: [{ instance_id: 'i-mac', ping_status: 'Online', last_ping_date_time: Time.now + 60 }] })
+    ssm.stub_responses(:describe_instance_information, online)
   end
 
   def stub_flow
@@ -75,32 +88,51 @@ RSpec.describe(DeployRootVolume) do
   end
 
   describe '#latest_macos_image' do
+    before { ssm.stub_responses(:describe_instance_information, online) }
+
     it 'picks the newest Amazon AMI of the macOS version the instance runs' do
       stub_images
-      expect(latest_macos_image(ec2, 'ami-current')).to(eq('ami-latest'))
+      expect(latest_macos_image(ec2, mac)).to(eq('ami-latest'))
     end
 
     it 'lists the Amazon AMIs of the same major version and architecture' do
       stub_images
-      latest_macos_image(ec2, 'ami-current')
+      latest_macos_image(ec2, mac)
       expect(requests(ec2, :describe_images).last).to(include(owners: ['amazon'], filters: include({ name: 'name', values: ['amzn-ec2-macos-27.*'] }, { name: 'architecture', values: ['arm64_mac'] })))
     end
 
+    it 'reads the macOS version from SSM when the launch AMI is gone' do
+      ec2.stub_responses(:describe_images, [{ images: listed_images }])
+      expect([latest_macos_image(ec2, mac(image_id: 'ami-gone')), requests(ec2, :describe_images).length]).to(eq(['ami-latest', 1]))
+    end
+
+    it 'falls back to the name of the current AMI when SSM has no version' do
+      ssm.stub_responses(:describe_instance_information, online(version: nil))
+      ec2.stub_responses(:describe_images, [{ images: [image('ami-current', 'amzn-ec2-macos-26.7.2-20261107-014754-arm64')] }, { images: listed_images }])
+      latest_macos_image(ec2, mac)
+      expect(requests(ec2, :describe_images).last[:filters]).to(include({ name: 'name', values: ['amzn-ec2-macos-26.*'] }))
+    end
+
     it 'keeps the current AMI when no other one is listed' do
-      ec2.stub_responses(:describe_images, [{ images: [image('ami-current', 'amzn-ec2-macos-27.2-20261107-015850-arm64')] }, { images: [] }])
-      expect(latest_macos_image(ec2, 'ami-current')).to(eq('ami-current'))
-    end
-
-    it 'needs --ami when the current AMI is not a macOS AMI it knows' do
-      ec2.stub_responses(:describe_images, { images: [image('ami-custom', 'golden-mac')] })
-      expect { latest_macos_image(ec2, 'ami-custom') }
-        .to(raise_error(PreflightError, /Cannot tell the macOS version of ami-custom \(golden-mac\): pass --ami/))
-    end
-
-    it 'needs --ami when the current AMI is gone' do
       ec2.stub_responses(:describe_images, { images: [] })
-      expect { latest_macos_image(ec2, 'ami-gone') }
-        .to(raise_error(PreflightError, /ami-gone \(not found\)/))
+      expect(latest_macos_image(ec2, mac(root_image: 'ami-swapped'))).to(eq('ami-swapped'))
+    end
+
+    it 'needs --ami when neither SSM nor the current AMI tells the version' do
+      ssm.stub_responses(:describe_instance_information, { instance_information_list: [] })
+      ec2.stub_responses(:describe_images, { images: [image('ami-custom', 'golden-mac')] })
+      expect { latest_macos_image(ec2, mac(image_id: 'ami-custom')) }
+        .to(raise_error(PreflightError, /Cannot tell the macOS version of i-mac \(not in SSM, and ami-custom is not a known macOS AMI\): pass --ami/))
+    end
+  end
+
+  describe '#current_root_image' do
+    it 'is the AMI recorded after the last root volume replacement' do
+      expect(current_root_image(mac(root_image: 'ami-swapped'))).to(eq('ami-swapped'))
+    end
+
+    it 'is the launch AMI before any replacement' do
+      expect(current_root_image(mac)).to(eq('ami-current'))
     end
   end
 
@@ -147,10 +179,77 @@ RSpec.describe(DeployRootVolume) do
 
     it 'gives up when the bootstrap does not finish' do
       stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
-      ssm.stub_responses(:describe_instance_information, { instance_information_list: [{ instance_id: 'i-mac', ping_status: 'Online', last_ping_date_time: Time.now + 60 }] })
       ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: '2026-01-01T00:00:00Z' }] })
       expect { wait_for_bootstrap(ec2, 'i-mac', Time.now) }
         .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap of i-mac to set a new UserDataCompleted tag/))
+    end
+
+    context 'when ec2-macos-init has finished' do
+      def since
+        @since ||= Time.now - 60
+      end
+
+      before do
+        stub_const('MACOS_INIT_CHECK_EVERY', 1)
+        ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: '2026-01-01T00:00:00Z' }] })
+        ssm.stub_responses(:send_command, { command: { command_id: 'c-1' } })
+      end
+
+      def quietly_fail
+        yield
+      rescue RuntimeError
+        nil
+      end
+
+      def init_output(finished, errors = '')
+        { status: 'Success', response_code: 0, standard_output_content: "#{finished.strftime('%s')}\n#{errors}" }
+      end
+
+      it 'fails at once when the bootstrap did not tag the instance' do
+        ssm.stub_responses(:get_command_invocation, init_output(Time.now, '] and err: exit status 10'))
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .to(raise_error(RuntimeError, /The bootstrap of i-mac failed: ec2-macos-init finished at .* without a new UserDataCompleted tag \(\] and err: exit status 10\)/))
+      end
+
+      it 'points to the ec2-macos-init log when no error line was found' do
+        ssm.stub_responses(:get_command_invocation, init_output(Time.now))
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .to(raise_error(RuntimeError, %r{see /var/log/amazon/ec2/ec2-macos-init.log}))
+      end
+
+      it 'reads the history of this instance' do
+        ssm.stub_responses(:get_command_invocation, init_output(Time.now))
+        quietly_fail { wait_for_bootstrap(ec2, 'i-mac', since) }
+        expect(requests(ssm, :send_command).first[:parameters].values.join).to(include('/usr/local/aws/ec2-macos-init/instances/i-mac/history.json'))
+      end
+
+      it 'keeps waiting while the history is older than the replacement' do
+        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        ssm.stub_responses(:get_command_invocation, init_output(since - 3600))
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))
+      end
+
+      it 'keeps waiting while ec2-macos-init has not written its history' do
+        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        ssm.stub_responses(:get_command_invocation, { status: 'Success', response_code: 0, standard_output_content: '' })
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))
+      end
+
+      it 'keeps waiting when the check cannot run' do
+        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        ssm.stub_responses(:send_command, 'InvalidInstanceId')
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))
+      end
+
+      it 'passes when the tag arrives with the history' do
+        ec2.stub_responses(:describe_tags, [{ tags: [] }, { tags: [{ key: 'UserDataCompleted', value: Time.now.utc.iso8601 }] }])
+        ssm.stub_responses(:get_command_invocation, init_output(Time.now))
+        expect { wait_for_bootstrap(ec2, 'i-mac', since) }
+          .not_to(raise_error)
+      end
     end
   end
 
@@ -193,9 +292,26 @@ RSpec.describe(DeployRootVolume) do
     end
 
     it 'does nothing when the instance already runs the newest AMI' do
-      ec2.stub_responses(:describe_images, [{ images: [image('ami-current', 'amzn-ec2-macos-27.2.1-20261114-012310-arm64')] }, { images: [image('ami-current', 'amzn-ec2-macos-27.2.1-20261114-012310-arm64')] }])
+      ec2.stub_responses(:describe_images, { images: [image('ami-current', 'amzn-ec2-macos-27.2.1-20261114-012310-arm64')] })
       output = quietly { replace_root_volume(options) }
       expect([replacements, output]).to(match([be_empty, include('already runs ami-current')]))
+    end
+
+    it 'does nothing when the last replacement already put the newest AMI on the root volume' do
+      ec2.stub_responses(:describe_instances, instance(image_id: 'ami-gone', root_image: 'ami-latest'))
+      output = quietly { replace_root_volume(options) }
+      expect([replacements, output]).to(match([be_empty, include('already runs ami-latest')]))
+    end
+
+    it 'records the AMI now on the root volume' do
+      quietly { replace_root_volume(options) }
+      expect(requests(ec2, :create_tags)).to(eq([{ resources: ['i-mac'], tags: [{ key: 'deploy-rb:root-image', value: 'ami-latest' }] }]))
+    end
+
+    it 'still succeeds when the AMI cannot be recorded' do
+      ec2.stub_responses(:create_tags, 'UnauthorizedOperation')
+      quietly { replace_root_volume(options) }
+      expect(events.last).to(eq([:deploy_succeeded, {}]))
     end
 
     it 'changes nothing in a dry run' do
@@ -230,7 +346,25 @@ RSpec.describe(DeployRootVolume) do
 
       it 'notifies the rollback and keeps the previous volume' do
         outcome
-        expect([events.map(&:first), requests(ec2, :delete_volume)]).to(eq([%i[rollback_started rollback_done], []]))
+        expect([events.map(&:first), requests(ec2, :delete_volume), requests(ec2, :create_tags)]).to(eq([%i[rollback_started rollback_done], [], []]))
+      end
+
+      def ping_during_replacement
+        during = nil
+        ec2.stub_responses(
+          :describe_replace_root_volume_tasks,
+          lambda { |_|
+            during = Time.now
+            { replace_root_volume_tasks: [{ task_state: 'succeeded' }] }
+          }
+        )
+        ssm.stub_responses(:describe_instance_information, [online, online, ->(_) { online(during) }, online(Time.now + 120)])
+      end
+
+      it 'waits for an SSM ping after the previous volume is back' do
+        ping_during_replacement
+        outcome
+        expect(requests(ssm, :describe_instance_information).length).to(eq(4))
       end
 
       it 'needs a human when the previous volume cannot be put back' do

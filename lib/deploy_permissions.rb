@@ -14,7 +14,7 @@ module DeployPermissions
   LOCK = %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter].freeze
   ROLLBACK = %w[autoscaling:TerminateInstanceInAutoScalingGroup].freeze
   INSTANCE_HEALTH = %w[ssm:SendCommand ssm:GetCommandInvocation].freeze
-  ROOT_VOLUME = %w[ec2:CreateReplaceRootVolumeTask ec2:DeleteVolume ec2:DescribeImages ec2:DescribeInstances ec2:DescribeReplaceRootVolumeTasks ec2:DescribeTags ssm:DescribeInstanceInformation].freeze
+  ROOT_VOLUME = %w[ec2:CreateReplaceRootVolumeTask ec2:CreateTags ec2:DeleteVolume ec2:DescribeImages ec2:DescribeInstances ec2:DescribeReplaceRootVolumeTasks ec2:DescribeTags ssm:DescribeInstanceInformation ssm:GetCommandInvocation ssm:SendCommand].freeze
 
   USER_ARN = %r{\Aarn:[^:]+:iam::\d+:user/}
   ASSUMED_ROLE_ARN = %r{\Aarn:(?<partition>[^:]+):sts::(?<account>\d+):assumed-role/(?<role>[^/]+)/}
