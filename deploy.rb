@@ -114,6 +114,10 @@ MACOS_INSTANCE = 'macos'
 MACOS_CODEDEPLOY_APPLICATION = 'worker'
 MACOS_IMAGE_OWNER = 'amazon'
 MACOS_IMAGE_MAJOR = /\Aamzn-ec2-macos-(?<major>\d+)[.-]/
+MACOS_ROOT_IMAGE_TAG = 'deploy-rb:root-image'
+MACOS_INIT_HISTORY = '/usr/local/aws/ec2-macos-init/instances/%<instance_id>s/history.json'
+MACOS_INIT_LOG = '/var/log/amazon/ec2/ec2-macos-init.log'
+MACOS_INIT_CHECK_EVERY = 6
 ROOT_VOLUME_TIMEOUT = 3600
 MACOS_BOOTSTRAP_TIMEOUT = 7200
 ROOT_VOLUME_FAILURE_STATES = %w[failing failed failed-detached].freeze
@@ -1685,15 +1689,30 @@ def describe_instance(client, instance_id)
   response.reservations.first.instances.first
 end
 
-def latest_macos_image(client, current_image_id)
-  response = with_network_retries("describing #{current_image_id}") { client.describe_images({ image_ids: [current_image_id] }) }
-  current = response.images.first
-  major = current&.name.to_s[MACOS_IMAGE_MAJOR, :major]
-  raise(PreflightError, "Cannot tell the macOS version of #{current_image_id} (#{current&.name || 'not found'}): pass --ami") if major.nil?
+def current_root_image(instance)
+  tag = instance.tags.to_a.find { |candidate| candidate.key == MACOS_ROOT_IMAGE_TAG }
+  tag&.value || instance.image_id
+end
 
-  filters = [{ name: 'name', values: ["amzn-ec2-macos-#{major}.*"] }, { name: 'architecture', values: [current.architecture] }, { name: 'state', values: ['available'] }]
+def running_macos_major(instance_id)
+  filters = [{ key: 'InstanceIds', values: [instance_id] }]
+  info = with_network_retries("reading the macOS version of #{instance_id}") { Aws::SSM::Client.new.describe_instance_information({ filters: filters }).instance_information_list.first }
+  info&.platform_version.to_s[/\A\d+/]
+end
+
+def image_macos_major(client, image_id)
+  response = with_network_retries("describing #{image_id}") { client.describe_images({ image_ids: [image_id] }) }
+  response.images.first&.name.to_s[MACOS_IMAGE_MAJOR, :major]
+end
+
+def latest_macos_image(client, instance)
+  current = current_root_image(instance)
+  major = running_macos_major(instance.instance_id) || image_macos_major(client, current)
+  raise(PreflightError, "Cannot tell the macOS version of #{instance.instance_id} (not in SSM, and #{current} is not a known macOS AMI): pass --ami") if major.nil?
+
+  filters = [{ name: 'name', values: ["amzn-ec2-macos-#{major}.*"] }, { name: 'architecture', values: [instance.architecture] }, { name: 'state', values: ['available'] }]
   response = with_network_retries("listing the macOS #{major} AMIs") { client.describe_images({ owners: [MACOS_IMAGE_OWNER], filters: filters }) }
-  (response.images.max_by(&:creation_date) || current).image_id
+  response.images.max_by(&:creation_date)&.image_id || current
 end
 
 def root_volume_id(instance)
@@ -1731,13 +1750,41 @@ rescue ArgumentError
   nil
 end
 
+def bootstrap_completed?(client, instance_id, since)
+  completed = user_data_completed_at(client, instance_id)
+  !completed.nil? && completed > since
+end
+
+def macos_init_finished_at(ssm, instance_id)
+  history = Shellwords.escape(format(MACOS_INIT_HISTORY, instance_id: instance_id))
+  invocation = run_standalone_command(ssm, instance_id, ["test -f #{history} || exit 0", "stat -f %m #{history}", "grep -E 'exit status|err:' #{Shellwords.escape(MACOS_INIT_LOG)} | tail -3"], 'deploy.rb: check ec2-macos-init')
+  lines = invocation.standard_output_content.to_s.lines.map(&:strip)
+  finished = lines.first.to_s.match?(/\A\d+\z/) ? Time.at(Integer(lines.first, 10)) : nil
+  [finished, lines.drop(1).join(' ')]
+rescue Aws::SSM::Errors::ServiceError, RuntimeError
+  [nil, '']
+end
+
+def check_macos_init(client, ssm, instance_id, since)
+  finished, errors = macos_init_finished_at(ssm, instance_id)
+  return unless finished && finished > since
+  return if bootstrap_completed?(client, instance_id, since)
+
+  raise("The bootstrap of #{instance_id} failed: ec2-macos-init finished at #{finished.utc.iso8601} without a new #{USER_DATA_TAG} tag (#{errors.empty? ? "see #{MACOS_INIT_LOG}" : errors})")
+end
+
 def wait_for_bootstrap(client, instance_id, since)
   deadline = Time.now + MACOS_BOOTSTRAP_TIMEOUT
   wait_for_ssm_online(instance_id, since, deadline)
+  ssm = Aws::SSM::Client.new
+
+  attempt = 0
 
   loop do
-    completed = user_data_completed_at(client, instance_id)
-    return if completed && completed > since
+    return if bootstrap_completed?(client, instance_id, since)
+
+    attempt += 1
+    check_macos_init(client, ssm, instance_id, since) if (attempt % MACOS_INIT_CHECK_EVERY).zero?
     raise("Timed out waiting for the bootstrap of #{instance_id} to set a new #{USER_DATA_TAG} tag") if Time.now > deadline
 
     sleep(AMI_POLL_INTERVAL)
@@ -1750,9 +1797,9 @@ def roll_back_root_volume(client, standalone, old_volume, error)
   notify(:rollback_started, error: error.message)
 
   begin
-    started = Time.now
     replace_root(client, instance_id, { volume_id: old_volume }, delete_replaced: true)
-    wait_for_ssm_online(instance_id, started, Time.now + ROOT_VOLUME_TIMEOUT)
+    replaced = Time.now
+    wait_for_ssm_online(instance_id, replaced, replaced + ROOT_VOLUME_TIMEOUT)
   rescue StandardError => e
     notify(:rollback_failed, error: error.message, rollback_error: e.message)
     raise(DeployErrors::NeedsHuman, "Root volume replacement failed (#{error.message}) and so did putting #{old_volume} back on #{name} (#{e.message}): check the instance.")
@@ -1770,6 +1817,12 @@ rescue StandardError => e
   roll_back_root_volume(client, standalone, old_volume, e)
 end
 
+def record_root_image(client, instance_id, image_id)
+  with_network_retries("tagging #{instance_id} with #{MACOS_ROOT_IMAGE_TAG}") { client.create_tags({ resources: [instance_id], tags: [{ key: MACOS_ROOT_IMAGE_TAG, value: image_id }] }) }
+rescue Aws::EC2::Errors::ServiceError => e
+  log_warn("Could not tag #{instance_id} with #{MACOS_ROOT_IMAGE_TAG}=#{image_id} (#{e.message}): the next run may replace its root volume again.")
+end
+
 def delete_replaced_volume(client, volume_id)
   with_network_retries("deleting #{volume_id}") { client.delete_volume({ volume_id: volume_id }) }
   log("Deleted the previous root volume #{volume_id}.")
@@ -1785,7 +1838,7 @@ def plan_root_volume(client, standalone, options)
   old_volume = root_volume_id(instance)
   raise(PreflightError, "#{name} has no EBS root volume to replace") if old_volume.nil?
 
-  { current: instance.image_id, image_id: requested_amis(options, [MACOS_INSTANCE])[MACOS_INSTANCE] || latest_macos_image(client, instance.image_id), old_volume: old_volume }
+  { current: current_root_image(instance), image_id: requested_amis(options, [MACOS_INSTANCE])[MACOS_INSTANCE] || latest_macos_image(client, instance), old_volume: old_volume }
 end
 
 def swap_root_volume(client, standalone, plan, previous, options)
@@ -1812,6 +1865,7 @@ def replace_root_volume(options)
   return log("DRY RUN: a real run would replace the root volume #{plan[:old_volume]} of #{standalone.last} (#{plan[:current]}) with #{plan[:image_id]}, wait for its bootstrap, then redeploy #{previous&.deployment_id || 'the latest deployment'}.") if dry_run?(options)
 
   swap_root_volume(client, standalone, plan, previous, options)
+  record_root_image(client, standalone.first, plan[:image_id])
   delete_replaced_volume(client, plan[:old_volume])
   notify(:deploy_succeeded)
 end

@@ -86,7 +86,7 @@ if [ -z "${target}" ]; then
   fatal "No target specified !"
 fi
 
-if ! echo "${document}" | grep -qE '^[A-Za-z0-9_-]+$'; then
+if ! grep -qE '^[A-Za-z0-9_-]+$' <<< "${document}"; then
   fatal "Invalid document name: ${document}"
 fi
 
@@ -105,12 +105,12 @@ if [ -n "$(aws configure get sso_session --profile "${profile}" 2>/dev/null || t
 fi
 
 # perform target lookup (AWS SSM target *must* be an EC2 instance ID)
-if echo "${target}" | grep -qE '^i-.*'; then
+if grep -qE '^i-.*' <<< "${target}"; then
   instances="${target} NONE NONE"
   echo "using instance ID ${target}" >&2
-elif echo "${target}" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+elif grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "${target}"; then
   filter="Name=private-ip-address,Values=${target}"
-elif echo "${target}" | grep -qE '^[a-z0-9\-]+$'; then
+elif grep -qE '^[a-z0-9\-]+$' <<< "${target}"; then
   filter="Name=tag:Name,Values=${target}"
 else
   fatal "Invalid target '${target}' !"
@@ -163,7 +163,7 @@ else
 fi
 
 if [ -n "${proxycommand_port}" ]; then
-  if ! echo "${proxycommand_port}" | grep -qE '^[0-9]+$'; then
+  if ! grep -qE '^[0-9]+$' <<< "${proxycommand_port}"; then
     fatal "Port must be numeric: ${proxycommand_port}"
   fi
 
@@ -183,10 +183,10 @@ else
   forward_local_port=${forward_array[2]}
 
   # Validate port numbers are numeric
-  if ! echo "${forward_remote_port}" | grep -qE '^[0-9]+$'; then
+  if ! grep -qE '^[0-9]+$' <<< "${forward_remote_port}"; then
     fatal "Remote port must be numeric: ${forward_remote_port}"
   fi
-  if ! echo "${forward_local_port}" | grep -qE '^[0-9]+$'; then
+  if ! grep -qE '^[0-9]+$' <<< "${forward_local_port}"; then
     fatal "Local port must be numeric: ${forward_local_port}"
   fi
 
