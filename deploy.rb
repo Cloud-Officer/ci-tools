@@ -115,6 +115,12 @@ MACOS_CODEDEPLOY_APPLICATION = 'worker'
 MACOS_IMAGE_OWNER = 'amazon'
 MACOS_IMAGE_MAJOR = /\Aamzn-ec2-macos-(?<major>\d+)[.-]/
 MACOS_ROOT_IMAGE_TAG = 'deploy-rb:root-image'
+MACOS_PREFLIGHT_SCRIPT = '/usr/local/libexec/deploy-rb-preflight'
+MACOS_PREFLIGHT_COMMANDS = [
+  "test -e #{MACOS_PREFLIGHT_SCRIPT} || exit 0",
+  "if [ \"$(stat -f %u #{MACOS_PREFLIGHT_SCRIPT})\" != 0 ] || [ -n \"$(find #{MACOS_PREFLIGHT_SCRIPT} -perm -022)\" ]; then echo '#{MACOS_PREFLIGHT_SCRIPT} must be owned by root and writable by root only' >&2; exit 1; fi",
+  "exec #{MACOS_PREFLIGHT_SCRIPT}"
+].freeze
 MACOS_INIT_HISTORY = '/usr/local/aws/ec2-macos-init/instances/%<instance_id>s/history.json'
 MACOS_INIT_LOG = '/var/log/amazon/ec2/ec2-macos-init.log'
 MACOS_INIT_CHECK_EVERY = 6
@@ -1791,8 +1797,9 @@ def wait_for_bootstrap(client, instance_id, since)
   end
 end
 
-def roll_back_root_volume(client, standalone, old_volume, error)
+def roll_back_root_volume(client, standalone, plan, error)
   instance_id, name = standalone
+  old_volume = plan[:old_volume]
   log_warn("Root volume replacement failed: #{error.message}")
   notify(:rollback_started, error: error.message)
 
@@ -1805,16 +1812,17 @@ def roll_back_root_volume(client, standalone, old_volume, error)
     raise(DeployErrors::NeedsHuman, "Root volume replacement failed (#{error.message}) and so did putting #{old_volume} back on #{name} (#{e.message}): check the instance.")
   end
 
+  record_root_image(client, instance_id, plan[:current])
   notify(:rollback_done, error: error.message)
   raise(DeployErrors::RolledBack, "Root volume replacement failed and #{name} is back on its previous root volume #{old_volume}: #{error.message}")
 end
 
-def with_root_volume_rollback(client, standalone, old_volume, options)
+def with_root_volume_rollback(client, standalone, plan, options)
   yield
 rescue StandardError => e
   raise if options[:'skip-rollback']
 
-  roll_back_root_volume(client, standalone, old_volume, e)
+  roll_back_root_volume(client, standalone, plan, e)
 end
 
 def record_root_image(client, instance_id, image_id)
@@ -1841,13 +1849,21 @@ def plan_root_volume(client, standalone, options)
   { current: current_root_image(instance), image_id: requested_amis(options, [MACOS_INSTANCE])[MACOS_INSTANCE] || latest_macos_image(client, instance), old_volume: old_volume }
 end
 
+def run_root_volume_preflight(standalone)
+  instance_id, name = standalone
+  invocation = run_standalone_command(Aws::SSM::Client.new, instance_id, MACOS_PREFLIGHT_COMMANDS, 'deploy.rb: check before the root volume replacement')
+  return if invocation.status == 'Success'
+
+  raise(PreflightError, "#{MACOS_PREFLIGHT_SCRIPT} failed on #{name} (#{invocation.status}, #{invocation.response_code}): #{invocation.standard_error_content.to_s.strip.lines.last(3).join.strip}")
+end
+
 def swap_root_volume(client, standalone, plan, previous, options)
   instance_id, name = standalone
   log("Replacing the root volume #{plan[:old_volume]} of #{name} with #{plan[:image_id]}...")
   started = Time.now
   replace_root(client, instance_id, { image_id: plan[:image_id] })
 
-  with_root_volume_rollback(client, standalone, plan[:old_volume], options) do
+  with_root_volume_rollback(client, standalone, plan, options) do
     log("Waiting for the bootstrap of #{name}...")
     wait_for_bootstrap(client, instance_id, started)
     redeploy_latest(standalone, AmiJob.new(MACOS_INSTANCE, name, redeployment: previous))
@@ -1862,6 +1878,7 @@ def replace_root_volume(options)
 
   check_for_other_deploys([MACOS_CODEDEPLOY_APPLICATION], { MACOS_CODEDEPLOY_APPLICATION => standalone }, nil, options)
   previous = find_redeployment({ codedeploy: Aws::CodeDeploy::Client.new, ec2: client }, MACOS_CODEDEPLOY_APPLICATION, standalone, options)
+  run_root_volume_preflight(standalone)
   return log("DRY RUN: a real run would replace the root volume #{plan[:old_volume]} of #{standalone.last} (#{plan[:current]}) with #{plan[:image_id]}, wait for its bootstrap, then redeploy #{previous&.deployment_id || 'the latest deployment'}.") if dry_run?(options)
 
   swap_root_volume(client, standalone, plan, previous, options)
