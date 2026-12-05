@@ -38,10 +38,9 @@ RSpec.describe(DeployRootVolume) do
     { image_id: id, name: name, architecture: 'arm64_mac', creation_date: created }
   end
 
-  def instance(state: 'running', image_id: 'ami-current', volume: 'vol-old', root_image: nil, preflight: nil)
+  def instance(state: 'running', image_id: 'ami-current', volume: 'vol-old', root_image: nil)
     mappings = volume ? [{ device_name: '/dev/sda1', ebs: { volume_id: volume } }] : []
     tags = root_image ? [{ key: 'deploy-rb:root-image', value: root_image }] : []
-    tags << { key: 'deploy-rb:preflight', value: preflight } if preflight
     { reservations: [{ instances: [{ instance_id: 'i-mac', image_id: image_id, architecture: 'arm64_mac', state: { name: state }, root_device_name: '/dev/sda1', block_device_mappings: mappings, tags: tags }] }] }
   end
 
@@ -69,6 +68,12 @@ RSpec.describe(DeployRootVolume) do
     ec2.stub_responses(:describe_replace_root_volume_tasks, states.map { |state| { replace_root_volume_tasks: [{ replace_root_volume_task_id: 'replacevol-1', task_state: state }] } })
     ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: (Time.now + 300).utc.iso8601, resource_id: 'i-mac' }] })
     ssm.stub_responses(:describe_instance_information, online)
+    stub_preflight('Success')
+  end
+
+  def stub_preflight(status, stderr = '')
+    ssm.stub_responses(:send_command, { command: { command_id: 'cmd-1' } })
+    ssm.stub_responses(:get_command_invocation, { status: status, response_code: status == 'Success' ? 0 : 1, standard_error_content: stderr })
   end
 
   def stub_flow
@@ -403,34 +408,23 @@ RSpec.describe(DeployRootVolume) do
       expect(replacements.first).to(include(image_id: 'ami-latest'))
     end
 
-    context 'with a deploy-rb:preflight tag' do
-      def stub_preflight(status, stderr = '')
-        ec2.stub_responses(:describe_instances, instance(preflight: '/usr/local/bin/check-env'))
-        ssm.stub_responses(:send_command, { command: { command_id: 'cmd-1' } })
-        ssm.stub_responses(:get_command_invocation, { status: status, response_code: status == 'Success' ? 0 : 1, standard_error_content: stderr })
-      end
-
-      it 'runs the tagged command on the instance before the swap' do
-        stub_preflight('Success')
+    context 'with the preflight script' do
+      it 'runs it as root on the instance before the swap, only when it is root-owned' do
         quietly { replace_root_volume(options) }
-        expect([requests(ssm, :send_command).first[:parameters].transform_keys(&:to_sym), replacements.length]).to(eq([{ commands: ['/usr/local/bin/check-env'] }, 1]))
+        commands = requests(ssm, :send_command).first[:parameters].transform_keys(&:to_sym)[:commands]
+        expect([commands.first, commands.last, commands[1], replacements.length]).to(match(['test -e /usr/local/libexec/deploy-rb-preflight || exit 0', 'exec /usr/local/libexec/deploy-rb-preflight', include('stat -f %u', '-perm -022'), 1]))
       end
 
-      it 'stops before any change when the command fails' do
+      it 'stops before any change when it fails' do
         stub_preflight('Failed', "environment file cannot be generated\n")
         error = outcome
-        expect([error.class, error.message, replacements, events]).to(match([PreflightError, /deploy-rb:preflight check failed on macos-beta2-standalone \(Failed, 1\): environment file cannot be generated/, [], []]))
+        expect([error.class, error.message, replacements, events]).to(match([PreflightError, %r{/usr/local/libexec/deploy-rb-preflight failed on macos-beta2-standalone \(Failed, 1\): environment file cannot be generated}, [], []]))
       end
 
       it 'runs it in a dry run too' do
         stub_preflight('Failed')
         expect(outcome(options.merge('dry-run': true))).to(be_a(PreflightError))
       end
-    end
-
-    it 'sends no preflight command without the tag' do
-      quietly { replace_root_volume(options) }
-      expect(requests(ssm, :send_command)).to(be_empty)
     end
 
     it 'rolls back when the replacement itself fails after the swap' do
