@@ -68,6 +68,12 @@ RSpec.describe(DeployRootVolume) do
     ec2.stub_responses(:describe_replace_root_volume_tasks, states.map { |state| { replace_root_volume_tasks: [{ replace_root_volume_task_id: 'replacevol-1', task_state: state }] } })
     ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: (Time.now + 300).utc.iso8601, resource_id: 'i-mac' }] })
     ssm.stub_responses(:describe_instance_information, online)
+    stub_preflight('Success')
+  end
+
+  def stub_preflight(status, stderr = '')
+    ssm.stub_responses(:send_command, { command: { command_id: 'cmd-1' } })
+    ssm.stub_responses(:get_command_invocation, { status: status, response_code: status == 'Success' ? 0 : 1, standard_error_content: stderr })
   end
 
   def stub_flow
@@ -346,7 +352,18 @@ RSpec.describe(DeployRootVolume) do
 
       it 'notifies the rollback and keeps the previous volume' do
         outcome
-        expect([events.map(&:first), requests(ec2, :delete_volume), requests(ec2, :create_tags)]).to(eq([%i[rollback_started rollback_done], [], []]))
+        expect([events.map(&:first), requests(ec2, :delete_volume)]).to(eq([%i[rollback_started rollback_done], []]))
+      end
+
+      it 'records the AMI of the previous volume, since EC2 keeps reporting the failed one' do
+        outcome
+        expect(requests(ec2, :create_tags)).to(eq([{ resources: ['i-mac'], tags: [{ key: 'deploy-rb:root-image', value: 'ami-current' }] }]))
+      end
+
+      it 'records the AMI tagged before the swap when there was one' do
+        ec2.stub_responses(:describe_instances, instance(image_id: 'ami-launch', root_image: 'ami-current'))
+        outcome
+        expect(requests(ec2, :create_tags).last[:tags]).to(eq([{ key: 'deploy-rb:root-image', value: 'ami-current' }]))
       end
 
       def ping_during_replacement
@@ -382,6 +399,31 @@ RSpec.describe(DeployRootVolume) do
       it 'leaves the new volume with --skip-rollback' do
         error = outcome(options.merge('skip-rollback': true))
         expect([error.message, replacements.length]).to(eq(['CodeDeploy d-1 is Failed', 1]))
+      end
+    end
+
+    it 'tries again after a rollback even though EC2 reports the failed AMI' do
+      ec2.stub_responses(:describe_instances, instance(image_id: 'ami-latest', root_image: 'ami-current'))
+      quietly { replace_root_volume(options) }
+      expect(replacements.first).to(include(image_id: 'ami-latest'))
+    end
+
+    context 'with the preflight script' do
+      it 'runs it as root on the instance before the swap, only when it is root-owned' do
+        quietly { replace_root_volume(options) }
+        commands = requests(ssm, :send_command).first[:parameters].transform_keys(&:to_sym)[:commands]
+        expect([commands.first, commands.last, commands[1], replacements.length]).to(match(['test -e /usr/local/libexec/deploy-rb-preflight || exit 0', 'exec /usr/local/libexec/deploy-rb-preflight', include('stat -f %u', '-perm -022'), 1]))
+      end
+
+      it 'stops before any change when it fails' do
+        stub_preflight('Failed', "environment file cannot be generated\n")
+        error = outcome
+        expect([error.class, error.message, replacements, events]).to(match([PreflightError, %r{/usr/local/libexec/deploy-rb-preflight failed on macos-beta2-standalone \(Failed, 1\): environment file cannot be generated}, [], []]))
+      end
+
+      it 'runs it in a dry run too' do
+        stub_preflight('Failed')
+        expect(outcome(options.merge('dry-run': true))).to(be_a(PreflightError))
       end
     end
 
