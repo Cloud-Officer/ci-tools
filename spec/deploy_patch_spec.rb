@@ -122,7 +122,7 @@ RSpec.describe(DeployPatch) do
     end
 
     it 'gives up after the patch time limit' do
-      stub_const('PATCH_TIMEOUT', -1)
+      stub_const('Deploy::Standalone::PATCH_TIMEOUT', -1)
       allow(self).to(receive_messages(wait_for_instance_state: nil, wait_for_ssm_online: nil))
       ssm.stub_responses(:get_command_invocation, invocation('Success', 0, boot('aaaaaaaa')))
       expect { quietly { reboot_standalone(ssm, 'i-api', boot('aaaaaaaa')) } }

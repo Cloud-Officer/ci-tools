@@ -405,7 +405,7 @@ RSpec.describe(DeployRollout) do
     end
 
     it 'does not accept a group whose new instances were all removed' do
-      stub_const('MAX_POLL_ATTEMPTS', 2)
+      stub_const('Deploy::Core::MAX_POLL_ATTEMPTS', 2)
       stub_old_instance
       elb.stub_responses(:describe_target_health, health('i-old': 'healthy'))
       expect { wait }
@@ -421,7 +421,7 @@ RSpec.describe(DeployRollout) do
     end
 
     it 'wants as many as the group keeps' do
-      stub_const('MAX_POLL_ATTEMPTS', 1)
+      stub_const('Deploy::Core::MAX_POLL_ATTEMPTS', 1)
       stub_group('i-new')
       ec2.stub_responses(:describe_instances, images('i-new': 'ami-new'))
       expect { wait(instance: 'worker', desired: 2) }
@@ -429,7 +429,7 @@ RSpec.describe(DeployRollout) do
     end
 
     it 'asks for at least one' do
-      stub_const('MAX_POLL_ATTEMPTS', 1)
+      stub_const('Deploy::Core::MAX_POLL_ATTEMPTS', 1)
       stub_group
       ec2.stub_responses(:describe_instances, images)
       expect { wait(instance: 'worker', desired: 0) }

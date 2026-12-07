@@ -174,7 +174,7 @@ RSpec.describe(DeployRollback) do
     end
 
     it 'times out when the replacements never come' do
-      stub_const('MAX_POLL_ATTEMPTS', 2)
+      stub_const('Deploy::Core::MAX_POLL_ATTEMPTS', 2)
       asg_client.stub_responses(:describe_auto_scaling_groups, group_data({ 'i-bad': 'InService' }, desired: 2))
       expect { quietly { wait_for_replacements(rollout, %w[i-bad], 1) } }
         .to(raise_error(/Timed out waiting for 1 healthy instance/))

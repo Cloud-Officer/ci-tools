@@ -184,7 +184,7 @@ RSpec.describe(DeployRootVolume) do
     end
 
     it 'gives up when the bootstrap does not finish' do
-      stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+      stub_const('Deploy::RootVolume::MACOS_BOOTSTRAP_TIMEOUT', 0)
       ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: '2026-01-01T00:00:00Z' }] })
       expect { wait_for_bootstrap(ec2, 'i-mac', Time.now) }
         .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap of i-mac to set a new UserDataCompleted tag/))
@@ -196,7 +196,7 @@ RSpec.describe(DeployRootVolume) do
       end
 
       before do
-        stub_const('MACOS_INIT_CHECK_EVERY', 1)
+        stub_const('Deploy::RootVolume::MACOS_INIT_CHECK_EVERY', 1)
         ec2.stub_responses(:describe_tags, { tags: [{ key: 'UserDataCompleted', value: '2026-01-01T00:00:00Z' }] })
         ssm.stub_responses(:send_command, { command: { command_id: 'c-1' } })
       end
@@ -230,21 +230,21 @@ RSpec.describe(DeployRootVolume) do
       end
 
       it 'keeps waiting while the history is older than the replacement' do
-        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        stub_const('Deploy::RootVolume::MACOS_BOOTSTRAP_TIMEOUT', 0)
         ssm.stub_responses(:get_command_invocation, init_output(since - 3600))
         expect { wait_for_bootstrap(ec2, 'i-mac', since) }
           .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))
       end
 
       it 'keeps waiting while ec2-macos-init has not written its history' do
-        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        stub_const('Deploy::RootVolume::MACOS_BOOTSTRAP_TIMEOUT', 0)
         ssm.stub_responses(:get_command_invocation, { status: 'Success', response_code: 0, standard_output_content: '' })
         expect { wait_for_bootstrap(ec2, 'i-mac', since) }
           .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))
       end
 
       it 'keeps waiting when the check cannot run' do
-        stub_const('MACOS_BOOTSTRAP_TIMEOUT', 0)
+        stub_const('Deploy::RootVolume::MACOS_BOOTSTRAP_TIMEOUT', 0)
         ssm.stub_responses(:send_command, 'InvalidInstanceId')
         expect { wait_for_bootstrap(ec2, 'i-mac', since) }
           .to(raise_error(RuntimeError, /Timed out waiting for the bootstrap/))

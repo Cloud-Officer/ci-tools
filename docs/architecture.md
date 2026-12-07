@@ -105,7 +105,9 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 
 **Purpose:** Automates AWS Auto Scaling Group (ASG), spot fleet, and Lambda deployments.
 
-**Location:** `deploy.rb`
+**Location:** `deploy.rb` (entry point), `lib/deploy.rb` and `lib/deploy/`
+
+`deploy.rb` only loads `lib/deploy.rb` and calls `deploy_from_cli`. The methods live in modules under `lib/deploy/`, one file per area: `Deploy::Core` (logging, threads, polling and retries, `~/.deploy/config.yaml`), `Deploy::Preflight` (credentials, permissions, other deploys), `Deploy::Ssm` (parameter snapshot and restore, deploy lock, standalone reset), `Deploy::Cloudfront`, `Deploy::Ami`, `Deploy::Rollout` (ASG, ELB and CloudFormation rollout and rollback), `Deploy::Healthcheck`, `Deploy::Standalone` (CodeDeploy checks, redeploy, patch and resize), `Deploy::RootVolume` (macOS), `Deploy::Runner` (deploy flow and resume command) and `Deploy::Cli` (options, run log, plugins). Each module holds its own constants and groups its methods in nested modules; `lib/deploy.rb` includes them into `Object`, so the methods stay private and callable without a receiver, as in a script.
 
 **Key Components:**
 
@@ -165,7 +167,7 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - Publishes Lambda versions and updates CloudFront distributions
 - Supports spot instance deployments with mixed instance policies
 
-**Internal Dependencies:** lib/ami_job.rb (AmiJob), lib/ami_status_table.rb (AmiStatusTable), lib/aws_sso.rb (AwsSso), lib/cli_main.rb (CliMain), lib/deploy_errors.rb (DeployErrors), lib/deploy_permissions.rb (DeployPermissions)
+**Internal Dependencies:** lib/deploy.rb and lib/deploy/*.rb (Deploy), lib/ami_job.rb (AmiJob), lib/ami_status_table.rb (AmiStatusTable), lib/aws_sso.rb (AwsSso), lib/cli_main.rb (CliMain), lib/deploy_errors.rb (DeployErrors), lib/deploy_permissions.rb (DeployPermissions), lib/plugin_manager.rb (PluginManager), lib/run_log.rb (RunLog), lib/tee_output.rb (TeeOutput)
 
 **External Dependencies:** aws-sdk-autoscaling, aws-sdk-cloudformation, aws-sdk-cloudfront, aws-sdk-codedeploy, aws-sdk-core, aws-sdk-ec2, aws-sdk-elasticloadbalancingv2, aws-sdk-iam, aws-sdk-lambda, aws-sdk-sns (the `sns` plugin), aws-sdk-ssm
 
@@ -534,7 +536,7 @@ All SOUP data is managed in [.soup.json](../.soup.json). The `soup.md` file is a
 
 **Purpose:** Safely deploy new AMIs to Auto Scaling Groups with zero-downtime.
 
-**Location:** `deploy.rb` in main deployment logic (scaling section after CloudFormation updates)
+**Location:** `lib/deploy/rollout.rb` (`Deploy::Rollout`, scaling after the CloudFormation update)
 
 **Implementation:**
 
@@ -668,34 +670,34 @@ can change.
 
 ### Error Handling
 
-| Control                | Implementation                                                     | Location                                                   |
-|------------------------|--------------------------------------------------------------------|------------------------------------------------------------|
-| Exception Wrapping     | Top-level rescue blocks with stack traces                          | `CliMain.run!` in `lib/cli_main.rb`                        |
-| Validation Errors      | CloudFormation validation error handling                           | `deploy.rb` in CloudFormation update section               |
-| Stack State Monitoring | Checks for failed stack states                                     | `deploy.rb` in stack status check                          |
-| SSM Parameter Rollback | Restores SSM snapshot when CFN update fails                        | `deploy.rb` in `restore_ssm_parameters`                    |
-| ASG Capacity Rollback  | Restores the desired capacity when a deploy fails after scale-up   | `deploy.rb` in `run_rolling_deploy_with_capacity_rollback` |
-| Key Rotation Rollback  | Re-activates original key, deletes new key, restores credentials   | `cycle-keys.rb` in `rollback_key_change`                   |
-| Exit Codes             | Non-zero exit codes on failures                                    | All scripts                                                |
+| Control                | Implementation                                                   | Location                                                               |
+|------------------------|------------------------------------------------------------------|------------------------------------------------------------------------|
+| Exception Wrapping     | Top-level rescue blocks with stack traces                        | `CliMain.run!` in `lib/cli_main.rb`                                    |
+| Validation Errors      | CloudFormation validation error handling                         | `lib/deploy/rollout.rb` in CloudFormation update section               |
+| Stack State Monitoring | Checks for failed stack states                                   | `lib/deploy/rollout.rb` in stack status check                          |
+| SSM Parameter Rollback | Restores SSM snapshot when CFN update fails                      | `lib/deploy/ssm.rb` in `restore_ssm_parameters`                        |
+| ASG Capacity Rollback  | Restores the desired capacity when a deploy fails after scale-up | `lib/deploy/rollout.rb` in `run_rolling_deploy_with_capacity_rollback` |
+| Key Rotation Rollback  | Re-activates original key, deletes new key, restores credentials | `cycle-keys.rb` in `rollback_key_change`                               |
+| Exit Codes             | Non-zero exit codes on failures                                  | All scripts                                                            |
 
 ### Operational Safety
 
-| Control             | Implementation                                            | Location                                              |
-|---------------------|-----------------------------------------------------------|-------------------------------------------------------|
-| Capacity Limits     | Respects ASG max_size constraints                         | `deploy.rb` in ASG update section                     |
-| Health Checks       | Waits for ELB target health before proceeding             | `deploy.rb` in `wait_for_healthy_instances`           |
-| Warm-up Period      | Fixed 60 s sleep for cache warming                        | `deploy.rb` in `WARMUP`                               |
-| Polling Timeouts    | Wait loops raise after a bounded attempt count            | `deploy.rb` in `poll_until`                           |
-| Secret Preservation | CFN `NoEcho` parameters updated with `use_previous_value` | `deploy.rb` in `mark_cfn_secrets_for_previous_value!` |
+| Control             | Implementation                                            | Location                                                          |
+|---------------------|-----------------------------------------------------------|-------------------------------------------------------------------|
+| Capacity Limits     | Respects ASG max_size constraints                         | `lib/deploy/rollout.rb` in ASG update section                     |
+| Health Checks       | Waits for ELB target health before proceeding             | `lib/deploy/rollout.rb` in `wait_for_healthy_instances`           |
+| Warm-up Period      | Fixed 60 s sleep for cache warming                        | `lib/deploy/rollout.rb` in `WARMUP`                               |
+| Polling Timeouts    | Wait loops raise after a bounded attempt count            | `lib/deploy/core.rb` in `poll_until`                              |
+| Secret Preservation | CFN `NoEcho` parameters updated with `use_previous_value` | `lib/deploy/rollout.rb` in `mark_cfn_secrets_for_previous_value!` |
 
 ### Logging and Monitoring
 
-| Control                | Implementation                                                  | Location                               |
-|------------------------|-----------------------------------------------------------------|----------------------------------------|
-| Progress Output        | Step-by-step status messages                                    | All scripts                            |
-| AWS Operation Logging  | Logs SSM parameter updates, stack changes                       | `deploy.rb`                            |
-| Stack Event Streaming  | Logs new CloudFormation stack events while the update is polled | `deploy.rb` in `wait_for_stack_update` |
-| Linter Result Tracking | Tracks pass/fail status across all linters                      | `linters` in `FAILED` variable check   |
+| Control                | Implementation                                                  | Location                                           |
+|------------------------|-----------------------------------------------------------------|----------------------------------------------------|
+| Progress Output        | Step-by-step status messages                                    | All scripts                                        |
+| AWS Operation Logging  | Logs SSM parameter updates, stack changes                       | `lib/deploy/`                                      |
+| Stack Event Streaming  | Logs new CloudFormation stack events while the update is polled | `lib/deploy/rollout.rb` in `wait_for_stack_update` |
+| Linter Result Tracking | Tracks pass/fail status across all linters                      | `linters` in `FAILED` variable check               |
 
 ### Failure Modes
 
