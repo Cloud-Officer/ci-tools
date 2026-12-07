@@ -5,6 +5,7 @@
 require 'aws-sdk-iam'
 require 'date'
 require 'iniparse'
+require 'tempfile'
 require_relative 'lib/aws_sso'
 require_relative 'lib/cli_main'
 
@@ -27,6 +28,18 @@ def with_credentials_lock(credentials_file_name)
   File.open("#{credentials_file_name}.lock", File::RDWR | File::CREAT, 0o600) do |lock_file|
     lock_file.flock(File::LOCK_EX)
     yield
+  end
+end
+
+def save_credentials(credentials)
+  content = credentials.to_ini
+  target = File.realpath(credentials.path)
+
+  Tempfile.create([File.basename(target), '.tmp'], File.dirname(target)) do |file|
+    file.write(content)
+    file.flush
+    file.fsync
+    File.rename(file.path, target)
   end
 end
 
@@ -67,7 +80,7 @@ def create_and_save_new_key(iam, credentials, profile, user_name, credentials_fi
 
   begin
     # The exclusive lock is already held by run_cycle_keys for the whole cycle.
-    credentials.save
+    save_credentials(credentials)
     puts("\tNew key saved into: #{credentials_file_name}")
   rescue StandardError => e
     warn("\tFailed to persist new key to #{credentials_file_name}, deleting #{new_access_key_id} from AWS...")
@@ -120,7 +133,7 @@ def rollback_key_change(iam, credentials, profile, user_name, new_access_key_id,
 
     credentials[profile]['aws_access_key_id'] = original_access_key
     credentials[profile]['aws_secret_access_key'] = original_secret_key
-    credentials.save
+    save_credentials(credentials)
     puts("\tRollback: restored original credentials")
   rescue StandardError => e
     warn("\tWARNING: Rollback failed - manual cleanup required!")

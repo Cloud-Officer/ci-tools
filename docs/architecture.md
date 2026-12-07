@@ -181,6 +181,7 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - Key rotation logic with age-based thresholds
 - `cleanup_secondary_keys`: Disables and deletes any non-primary keys before rotation
 - `create_and_save_new_key`: Creates a new access key and persists it under an exclusive file lock
+- `save_credentials`: Replaces the credentials file atomically: writes the rendered INI to a `0600` temp file in the same directory, fsyncs it, then renames it over the file (following a symlinked `~/.aws/credentials` to its target), so a failed write leaves the original file intact
 - `new_key_usable?`: Polls IAM with the new key until it authenticates (`NEW_KEY_ACTIVATION_ATTEMPTS` × `NEW_KEY_ACTIVATION_DELAY_SECONDS`), absorbing IAM's eventual consistency before the old key is retired
 - `with_new_key_retry`: Retries the old-key disable and delete when IAM still rejects the new key with `InvalidClientTokenId`, re-raising after the last attempt
 - `with_credentials_lock`: Wraps the read, rotation, and save in a single exclusive lock on the sibling `~/.aws/credentials.lock` file. `flock` is tied to the open file description, so the save paths must not re-open the lock file or they would deadlock against the lock already held
@@ -196,11 +197,11 @@ CI-Tools is a collection of DevOps automation tools designed to run locally or w
 - Retires the old key through a client built from the **new** key, so neither the delete nor the rollback is signed with the credentials being invalidated
 - Rolls back (re-activates the original key, then deletes the new key and restores the original credentials) if disabling or deleting the old key fails
 - Disables and deletes old keys after successful rotation
-- Updates credentials file with new key material
+- Updates credentials file with new key material through an atomic temp-file-plus-rename (`save_credentials`), on rotation and on rollback
 
 **Internal Dependencies:** lib/aws_sso.rb (AwsSso), lib/cli_main.rb (CliMain)
 
-**External Dependencies:** aws-sdk-iam, date, iniparse
+**External Dependencies:** aws-sdk-iam, date, iniparse, tempfile
 
 ### encrypt-logs.rb
 
@@ -565,7 +566,7 @@ All SOUP data is managed in [.soup.json](../.soup.json). The `soup.md` file is a
 3. Check age of current key (threshold: 80 days, `KEY_AGE_DAYS_THRESHOLD`), skipping unless `--force`
 4. Disable and delete any secondary keys — destructive, so it runs only after the guards above, never on a no-op path
 5. Create new access key
-6. Update credentials file with new key under an exclusive file lock
+6. Update credentials file with new key under an exclusive file lock, atomically (temp file, fsync, rename)
 7. Poll IAM with the new key (`new_key_usable?`) until it authenticates, absorbing IAM's eventual consistency, and roll back through the still-active old key if it never does
 8. Disable old key, signed with the new key's own credentials (retried on `InvalidClientTokenId` by `with_new_key_retry`)
 9. Delete old key, with the same retry
@@ -577,6 +578,7 @@ All SOUP data is managed in [.soup.json](../.soup.json). The `soup.md` file is a
 - Supports force rotation regardless of key age
 - Holds an exclusive `flock` on `~/.aws/credentials.lock` across the whole read-modify-write cycle to prevent concurrent runs from reverting each other's rotations
 - Rollback path restores the original credentials if old-key disable/delete fails
+- Every save of `~/.aws/credentials` is atomic, so a full disk, I/O error or killed process never leaves the file empty or half-written
 - Secondary-key cleanup is gated behind the username and age checks, so a mismatched or too-young profile never loses keys
 
 ### Instance Lookup Algorithm
