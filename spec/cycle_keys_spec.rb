@@ -81,7 +81,7 @@ RSpec.describe(CycleKeys) do
         { access_key: { access_key_id: 'AKIANEWKEY123', secret_access_key: 'secret123', user_name: user_name, status: 'Active' } }
       )
       allow(credentials).to(receive(:[]).with('test-profile').and_return({}))
-      allow(credentials).to(receive(:save))
+      allow(self).to(receive(:save_credentials))
       allow(File).to(receive(:open).with('/tmp/test-credentials.lock', anything, anything).and_yield(lock_file))
       allow(lock_file).to(receive(:flock))
     end
@@ -94,7 +94,7 @@ RSpec.describe(CycleKeys) do
 
     it 'saves without taking its own lock, which the caller already holds' do
       create_and_save_new_key(iam, credentials, 'test-profile', user_name, '/tmp/test-credentials')
-      expect(credentials).to(have_received(:save))
+      expect(self).to(have_received(:save_credentials).with(credentials))
     end
 
     it 'does not re-open the lock file, which would deadlock against the held lock' do
@@ -110,9 +110,9 @@ RSpec.describe(CycleKeys) do
       expect(cred_hash['aws_secret_access_key']).to(eq('secret123'))
     end
 
-    context 'when credentials.save raises' do
+    context 'when saving the credentials raises' do
       before do
-        allow(credentials).to(receive(:save).and_raise(Errno::EACCES.new('permission denied')))
+        allow(self).to(receive(:save_credentials).and_raise(Errno::EACCES.new('permission denied')))
         allow(iam).to(receive(:delete_access_key).and_call_original)
       end
 
@@ -131,15 +131,104 @@ RSpec.describe(CycleKeys) do
       end
     end
 
-    context 'when credentials.save raises and cleanup also fails' do
+    context 'when saving the credentials raises and cleanup also fails' do
       before do
-        allow(credentials).to(receive(:save).and_raise(Errno::EACCES.new('permission denied')))
+        allow(self).to(receive(:save_credentials).and_raise(Errno::EACCES.new('permission denied')))
         allow(iam).to(receive(:delete_access_key).and_raise(Aws::IAM::Errors::ServiceError.new(nil, 'cleanup failed')))
       end
 
       it 'still re-raises the original disk error' do
         expect { create_and_save_new_key(iam, credentials, 'test-profile', user_name, '/tmp/test-credentials') }
           .to(raise_error(Errno::EACCES))
+      end
+    end
+  end
+
+  describe 'persisting the credentials file' do
+    let(:iam)  { Aws::IAM::Client.new(stub_responses: true) }
+    let(:dir)  { Dir.mktmpdir                               }
+    let(:path) { File.join(dir, 'credentials')              }
+    let(:credentials) do
+      File.write(path, original)
+      File.chmod(0o600, path)
+      IniParse.open(path)
+    end
+
+    def original
+      "[default]\naws_access_key_id = AKIADEFAULT\n\n[dev]\naws_access_key_id = AKIAOLD\naws_secret_access_key = oldsecret"
+    end
+
+    def rotate_ignoring(error_class)
+      create_and_save_new_key(iam, credentials, 'dev', 'alice', path)
+    rescue error_class
+      nil
+    end
+
+    before do
+      iam.stub_responses(:create_access_key, { access_key: { access_key_id: 'AKIANEW', secret_access_key: 'newsecret', user_name: 'alice', status: 'Active' } })
+    end
+
+    after { FileUtils.remove_entry(dir) }
+
+    it 'leaves the original file intact when rendering the new content fails partway' do
+      allow(credentials).to(receive(:to_ini).and_raise(Errno::ENOSPC))
+      rotate_ignoring(Errno::ENOSPC)
+      expect(File.read(path)).to(eq(original))
+    end
+
+    it 'leaves the original file intact and no temp file behind when the rename fails', :aggregate_failures do
+      allow(File).to(receive(:rename).and_raise(Errno::EIO))
+      expect { save_credentials(credentials) }
+        .to(raise_error(Errno::EIO))
+      expect(File.read(path)).to(eq(original))
+      expect(Dir.children(dir)).to(eq(['credentials']))
+    end
+
+    it 'writes the rotated key and keeps every other profile', :aggregate_failures do
+      create_and_save_new_key(iam, credentials, 'dev', 'alice', path)
+      saved = IniParse.open(path)
+      expect(saved['dev']['aws_access_key_id']).to(eq('AKIANEW'))
+      expect(saved['dev']['aws_secret_access_key']).to(eq('newsecret'))
+      expect(saved['default']['aws_access_key_id']).to(eq('AKIADEFAULT'))
+    end
+
+    it 'replaces the file with one readable only by its owner and leaves no temp file', :aggregate_failures do
+      File.chmod(0o644, credentials.path)
+      save_credentials(credentials)
+      expect(File.stat(path).mode & 0o777).to(eq(0o600))
+      expect(Dir.children(dir)).to(eq(['credentials']))
+    end
+
+    def contents_at_rename
+      renamed = []
+      allow(File).to(
+        receive(:rename).and_wrap_original do |rename, from, to|
+          renamed << File.read(from)
+          rename.call(from, to)
+        end
+      )
+      renamed
+    end
+
+    it 'has the complete new content on disk before renaming it into place' do
+      renamed = contents_at_rename
+      save_credentials(credentials)
+      expect(renamed).to(eq([credentials.to_ini]))
+    end
+
+    context 'when the credentials file is a symlink' do
+      let(:link) { File.join(dir, 'link') }
+
+      before do
+        File.symlink(path, link)
+        credentials.path = link
+        credentials['dev']['aws_access_key_id'] = 'AKIALINKED'
+      end
+
+      it 'writes through to the target instead of replacing the link', :aggregate_failures do
+        save_credentials(credentials)
+        expect(File.symlink?(link)).to(be(true))
+        expect(IniParse.open(path)['dev']['aws_access_key_id']).to(eq('AKIALINKED'))
       end
     end
   end
@@ -160,7 +249,7 @@ RSpec.describe(CycleKeys) do
       allow(Aws::IAM::Client).to(receive(:new).and_return(iam))
       allow(iam).to(receive(:delete_access_key).and_call_original)
       allow(credentials).to(receive(:[]).with('test-profile').and_return(cred_hash))
-      allow(credentials).to(receive(:save))
+      allow(self).to(receive(:save_credentials))
       allow(File).to(receive(:open).with('/tmp/test-credentials.lock', anything, anything).and_yield(lock_file))
       allow(lock_file).to(receive(:flock))
     end
@@ -168,7 +257,7 @@ RSpec.describe(CycleKeys) do
     it 'deletes the new key and saves restored credentials', :aggregate_failures do
       call_rollback
       expect(iam).to(have_received(:delete_access_key).with(hash_including(access_key_id: 'AKIANEWKEY123', user_name: 'testuser')))
-      expect(credentials).to(have_received(:save))
+      expect(self).to(have_received(:save_credentials).with(credentials))
       # The lock is the caller's; re-opening it here would deadlock.
       expect(File).not_to(have_received(:open).with('/tmp/test-credentials.lock', anything, anything))
     end
@@ -189,7 +278,7 @@ RSpec.describe(CycleKeys) do
       allow(iam).to(receive(:update_access_key).and_raise(Aws::IAM::Errors::ServiceError.new(nil, 'reactivate failed')))
       expect { call_rollback }
         .not_to(raise_error)
-      expect(credentials).to(have_received(:save))
+      expect(self).to(have_received(:save_credentials).with(credentials))
     end
 
     it 're-activates the original key before deleting the new one' do
@@ -213,8 +302,8 @@ RSpec.describe(CycleKeys) do
         .not_to(raise_error)
     end
 
-    it 'swallows errors from credentials.save without raising' do
-      allow(credentials).to(receive(:save).and_raise(Errno::EACCES.new('permission denied')))
+    it 'swallows errors from saving the credentials without raising' do
+      allow(self).to(receive(:save_credentials).and_raise(Errno::EACCES.new('permission denied')))
       expect { call_rollback }
         .not_to(raise_error)
     end
@@ -337,7 +426,7 @@ RSpec.describe(CycleKeys) do
     before do
       allow(Aws::IAM::Client).to(receive(:new).and_return(iam))
       allow(credentials).to(receive(:[]).with('dev').and_return(cred_hash))
-      allow(credentials).to(receive(:save))
+      allow(self).to(receive(:save_credentials))
       allow(File).to(receive(:open).with("#{Dir.home}/.aws/credentials.lock", anything, anything).and_yield(lock_file))
       allow(lock_file).to(receive(:flock))
       iam.stub_responses(:create_access_key, { access_key: { access_key_id: 'AKIANEWKEY123', secret_access_key: 'newsecret', user_name: 'alice', status: 'Active' } })
@@ -544,7 +633,7 @@ RSpec.describe(CycleKeys) do
         allow(iam).to(receive(:create_access_key).and_call_original)
         allow(iam).to(receive(:update_access_key).and_call_original)
         allow(iam).to(receive(:delete_access_key).and_call_original)
-        allow(credentials).to(receive(:save))
+        allow(self).to(receive(:save_credentials))
         allow(File).to(receive(:open).with("#{Dir.home}/.aws/credentials.lock", anything, anything).and_yield(lock_file))
         allow(lock_file).to(receive(:flock))
       end
@@ -557,7 +646,7 @@ RSpec.describe(CycleKeys) do
         process_credential_profile(credentials, 'dev', options)
         expect(iam).to(have_received(:delete_access_key).with(hash_including(access_key_id: 'AKIASECONDARY')))
         expect(iam).to(have_received(:create_access_key).with(hash_including(user_name: 'alice')))
-        expect(credentials).to(have_received(:save))
+        expect(self).to(have_received(:save_credentials).with(credentials))
       end
 
       it 'disables then deletes the old key', :aggregate_failures do
@@ -580,7 +669,7 @@ RSpec.describe(CycleKeys) do
       before do
         iam.stub_responses(:list_access_keys, { access_key_metadata: [{ access_key_id: 'AKIACURRENT', user_name: 'alice', create_date: Time.now - (100 * 24 * 60 * 60), status: 'Active' }] })
         iam.stub_responses(:create_access_key, { access_key: { access_key_id: 'AKIANEWKEY123', secret_access_key: 'newsecret', user_name: 'alice', status: 'Active' } })
-        allow(credentials).to(receive(:save))
+        allow(self).to(receive(:save_credentials))
         allow(File).to(receive(:open).with("#{Dir.home}/.aws/credentials.lock", anything, anything).and_yield(lock_file))
         allow(lock_file).to(receive(:flock))
         allow(iam).to(receive(:update_access_key))
@@ -616,7 +705,7 @@ RSpec.describe(CycleKeys) do
         allow(iam).to(receive(:delete_access_key).and_call_original)
         # Fail the disable step (status Inactive) so the captured rollback lambda fires; re-activate (Active) succeeds.
         allow(iam).to(receive(:update_access_key)) { |args| raise(Aws::IAM::Errors::ServiceError.new(nil, 'disable failed')) if args[:status] == 'Inactive' }
-        allow(credentials).to(receive(:save))
+        allow(self).to(receive(:save_credentials))
         allow(File).to(receive(:open).with("#{Dir.home}/.aws/credentials.lock", anything, anything).and_yield(lock_file))
         allow(lock_file).to(receive(:flock))
       end
