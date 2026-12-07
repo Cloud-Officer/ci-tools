@@ -366,6 +366,20 @@ RSpec.describe(CycleKeys) do
     end
   end
 
+  describe '#credentials_file' do
+    before { allow(ENV).to(receive(:fetch).and_call_original) }
+
+    it 'defaults to ~/.aws/credentials' do
+      allow(ENV).to(receive(:fetch).with('AWS_SHARED_CREDENTIALS_FILE', anything)) { |_, default| default }
+      expect(credentials_file).to(eq(File.join(Dir.home, '.aws', 'credentials')))
+    end
+
+    it 'honours AWS_SHARED_CREDENTIALS_FILE' do
+      allow(ENV).to(receive(:fetch).with('AWS_SHARED_CREDENTIALS_FILE', anything).and_return('/tmp/creds'))
+      expect(credentials_file).to(eq('/tmp/creds'))
+    end
+  end
+
   describe '#run_cycle_keys' do
     let(:credentials_path) { "#{Dir.home}/.aws/credentials" }
     let(:credentials)      { instance_double(IniParse::Document)                   }
@@ -426,6 +440,23 @@ RSpec.describe(CycleKeys) do
       stub_read_ordering_guard
       expect { run_cycle_keys({ profile: 'dev', username: 'alice' }) }
         .not_to(raise_error)
+    end
+
+    context 'when AWS_SHARED_CREDENTIALS_FILE names another file' do
+      let(:credentials_path) { '/tmp/creds' }
+
+      before do
+        allow(ENV).to(receive(:fetch).and_call_original)
+        allow(ENV).to(receive(:fetch).with('AWS_SHARED_CREDENTIALS_FILE', anything).and_return(credentials_path))
+        allow(self).to(receive(:process_credential_profile).and_return(:rotated))
+      end
+
+      it 'locks, reads and rotates that file', :aggregate_failures do
+        capture_stdout { run_cycle_keys({ profile: 'dev', username: 'alice' }) }
+        expect(File).to(have_received(:open).with('/tmp/creds.lock', anything, anything))
+        expect(IniParse).to(have_received(:open).with('/tmp/creds'))
+        expect(self).to(have_received(:process_credential_profile).with(credentials, 'dev', anything, '/tmp/creds'))
+      end
     end
 
     context 'when no profile in credentials matches the --profile arg' do
@@ -564,6 +595,11 @@ RSpec.describe(CycleKeys) do
         process_credential_profile(credentials, 'dev', options)
         expect(iam).to(have_received(:update_access_key).with(hash_including(access_key_id: 'AKIACURRENT', status: 'Inactive')))
         expect(iam).to(have_received(:delete_access_key).with(hash_including(access_key_id: 'AKIACURRENT')))
+      end
+
+      it 'reports the new key saved into the credentials file it was given' do
+        expect { process_credential_profile(credentials, 'dev', options, '/tmp/creds') }
+          .to(output(%r{New key saved into: /tmp/creds}).to_stdout)
       end
 
       it 'retires the old key with a client built from the NEW key, not the key being retired' do

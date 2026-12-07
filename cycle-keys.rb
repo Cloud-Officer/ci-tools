@@ -175,11 +175,14 @@ def find_primary_key_user(metadata_list, primary_key_id)
   [metadata.user_name, age_days]
 end
 
-def process_credential_profile(credentials, profile, options)
+def credentials_file
+  ENV.fetch('AWS_SHARED_CREDENTIALS_FILE', File.join(Dir.home, '.aws', 'credentials'))
+end
+
+def process_credential_profile(credentials, profile, options, credentials_file_name = credentials_file)
   region = credentials[profile]['region'] || DEFAULT_REGION
   access_key = credentials[profile]['aws_access_key_id']
   secret_key = credentials[profile]['aws_secret_access_key']
-  credentials_file_name = "#{Dir.home}/.aws/credentials"
 
   puts("Processing \"#{profile}\" in #{region}: #{access_key}")
   iam = build_iam_client(region, access_key, secret_key)
@@ -287,13 +290,13 @@ def parse_cycle_keys_options(argv = ARGV)
 end
 
 def run_cycle_keys(options)
-  credentials_file_name = "#{Dir.home}/.aws/credentials"
+  credentials_file_name = credentials_file
   return report_missing_profile(options[:profile], "AWS credentials file not found: #{credentials_file_name}") unless File.exist?(credentials_file_name)
 
   result, profile_found =
     with_credentials_lock(credentials_file_name) do
       puts("Reading #{credentials_file_name}")
-      rotate_profile(IniParse.open(credentials_file_name), options)
+      rotate_profile(IniParse.open(credentials_file_name), options, credentials_file_name)
     end
 
   return report_missing_profile(options[:profile], "Profile '#{options[:profile]}' not found in #{credentials_file_name}") unless profile_found
@@ -306,7 +309,7 @@ def run_cycle_keys(options)
   end
 end
 
-def rotate_profile(credentials, options)
+def rotate_profile(credentials, options, credentials_file_name)
   result = nil
   profile_found = false
 
@@ -314,7 +317,7 @@ def rotate_profile(credentials, options)
     next if section.key != options[:profile]
 
     profile_found = true
-    result = process_credential_profile(credentials, section.key, options)
+    result = process_credential_profile(credentials, section.key, options, credentials_file_name)
   end
 
   [result, profile_found]
