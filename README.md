@@ -99,8 +99,8 @@ generate-codeowners '@build_owner_GitHub_id' '@default_owner_GitHub_id'
 
 ### cycle-keys
 
-This script reads your `~/.aws/credentials` file, creates a new key if the current one is too old, saves it in
-your `credentials` file, and disables and deletes the other one. A profile that signs in with AWS SSO has no access key, so
+This script reads your `~/.aws/credentials` file (or the file `AWS_SHARED_CREDENTIALS_FILE` names), creates a new key if the current one is too old, saves it in
+that file, and disables and deletes the other one. A profile that signs in with AWS SSO has no access key, so
 the script says so and exits successfully.
 
 #### Usage cycle-keys
