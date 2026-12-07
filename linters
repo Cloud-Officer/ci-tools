@@ -181,12 +181,7 @@ find_shell_scripts() {
   done < <(find_lintable "*" -type f -perm -u+x ! -name "*.*")
 }
 
-# Custom shell-script rules that shellcheck doesn't cover, ported from the
-# historical shell_linter.rb. Runs after shellcheck over the same *.sh files:
-#   SL0001 - prefer ${var} over $var
-#   SL0002 - prefer == over a single = inside [ ... ]
-# Single-quoted spans, escaped \$ and comments are ignored; a
-# `# shellcheck disable=all` directive skips the rest of that file.
+# SL0001: prefer ${var}; SL0002: prefer == inside [ ]
 shell_lint_custom() {
   local sh_files=()
   mapfile -t sh_files < <(find_shell_scripts)
@@ -211,7 +206,7 @@ shell_lint_custom() {
       msg["SL0001"]  = "Use ${var} with braces instead of $var for readability and to avoid ambiguity with adjacent text."
       hint["SL0001"] = "Replace $var with ${var}."
       sev["SL0002"]  = "warning"
-      msg["SL0002"]  = "Inside [ ... ], use '\''=='\'' for string equality; a single '\''='\'' looks like assignment."
+      msg["SL0002"]  = "In a single-bracket test, use '\''=='\'' for string equality; a single '\''='\'' looks like assignment."
       hint["SL0002"] = "Replace '\''='\'' with '\''=='\''."
     }
     FNR == 1 { inside_quotes = 0 }
