@@ -183,12 +183,16 @@ RSpec.describe(DeployPackages) do
   end
 
   describe 'the SSM commands' do
+    it 'writes no file in /tmp, where the brew user could plant a symlink for root to follow' do
+      expect((MACOS_OUTDATED_COMMANDS + MACOS_BACKUP_COMMANDS).join("\n")).not_to(include('/tmp/'))
+    end
+
     it 'skips the pinned formulas' do
       expect(MACOS_OUTDATED_COMMANDS.join("\n")).to(include('list --pinned', 'grep -qxF'))
     end
 
     it 'clones Homebrew so the backup is quick and takes no space' do
-      expect(MACOS_BACKUP_COMMANDS).to(include('cp -cRp /opt/homebrew /opt/homebrew.deploy-rb 2> /tmp/deploy-rb-backup.err || true'))
+      expect(MACOS_BACKUP_COMMANDS).to(include('errors="$(cp -cRp /opt/homebrew /opt/homebrew.deploy-rb 2>&1 >/dev/null || true)"'))
     end
 
     it 'runs Homebrew as its owner, never as root' do

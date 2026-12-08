@@ -125,21 +125,19 @@ MACOS_HOMEBREW = '/opt/homebrew'
 MACOS_HOMEBREW_BACKUP = '/opt/homebrew.deploy-rb'
 MACOS_HOMEBREW_FAILED = '/opt/homebrew.deploy-rb-failed'
 MACOS_BREW = "sudo -u ec2-user -H env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 #{MACOS_HOMEBREW}/bin/brew".freeze
-MACOS_OUTDATED_FILE = '/tmp/deploy-rb-outdated'
 MACOS_OUTDATED_COMMANDS = [
   'set -e',
   'cd /tmp',
   "#{MACOS_BREW} update --quiet >/dev/null",
   "pinned=\"$(#{MACOS_BREW} list --pinned)\"",
-  "#{MACOS_BREW} outdated --formula --quiet > #{MACOS_OUTDATED_FILE}",
-  "while read -r formula; do printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula\"; done < #{MACOS_OUTDATED_FILE}"
+  "outdated=\"$(#{MACOS_BREW} outdated --formula --quiet)\"",
+  "printf '%s\\n' \"$outdated\" | while read -r formula; do [ -z \"$formula\" ] || printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula\"; done"
 ].freeze
-MACOS_BACKUP_ERRORS = '/tmp/deploy-rb-backup.err'
 MACOS_BACKUP_COMMANDS = [
   'set -e',
   "rm -rf #{MACOS_HOMEBREW_BACKUP}",
-  "cp -cRp #{MACOS_HOMEBREW} #{MACOS_HOMEBREW_BACKUP} 2> #{MACOS_BACKUP_ERRORS} || true",
-  "if grep -v 'is a socket (not copied)' #{MACOS_BACKUP_ERRORS} | grep -q .; then cat #{MACOS_BACKUP_ERRORS} >&2; exit 1; fi",
+  "errors=\"$(cp -cRp #{MACOS_HOMEBREW} #{MACOS_HOMEBREW_BACKUP} 2>&1 >/dev/null || true)\"",
+  "if printf '%s\\n' \"$errors\" | grep -v 'is a socket (not copied)' | grep -q .; then printf '%s\\n' \"$errors\" >&2; exit 1; fi",
   "test -x #{MACOS_HOMEBREW_BACKUP}/bin/brew"
 ].freeze
 MACOS_UPGRADE_COMMANDS = ['cd /tmp', "#{MACOS_BREW} upgrade --formula --quiet || echo 'brew upgrade left some formulas behind (pinned, or depending on a pinned formula)' >&2"].freeze
