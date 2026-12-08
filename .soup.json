@@ -38,11 +38,11 @@
   "Ruby:aws-partitions": {
     "language": "Ruby",
     "package": "aws-partitions",
-    "version": "1.1316.0",
+    "version": "1.1317.0",
     "license": "Apache-2.0",
     "description": "Provides interfaces to enumerate AWS partitions, regions, and services.",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -110,11 +110,11 @@
   "Ruby:aws-sdk-core": {
     "language": "Ruby",
     "package": "aws-sdk-core",
-    "version": "3.274.0",
+    "version": "3.275.0",
     "license": "Apache-2.0",
     "description": "Provides API clients for AWS",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -146,11 +146,11 @@
   "Ruby:aws-sdk-iam": {
     "language": "Ruby",
     "package": "aws-sdk-iam",
-    "version": "1.170.0",
+    "version": "1.171.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for AWS Identity and Access Management (IAM)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-08",
     "risk_level": "High",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -434,11 +434,11 @@
   "Ruby:prism": {
     "language": "Ruby",
     "package": "prism",
-    "version": "2.1.0",
+    "version": "2.2.0",
     "license": "MIT",
     "description": "Prism Ruby parser",
     "website": "https://github.com/ruby/prism",
-    "last_verified_at": "2026-11-09",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -494,11 +494,11 @@
   "Ruby:rexml": {
     "language": "Ruby",
     "package": "rexml",
-    "version": "3.4.5",
+    "version": "3.4.6",
     "license": "BSD-2-Clause",
     "description": "An XML toolkit for Ruby",
     "website": "https://github.com/ruby/rexml",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -710,11 +710,11 @@
   "Ruby:webmock": {
     "language": "Ruby",
     "package": "webmock",
-    "version": "4.3.0",
+    "version": "4.4.0",
     "license": "MIT",
     "description": "WebMock allows stubbing HTTP requests and setting expectations on HTTP requests.",
     "website": "https://github.com/bblimke/webmock",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Stub HTTP requests in the RSpec suite",
     "verification_reasoning": "Standard Ruby HTTP stubbing library, integrates directly with RSpec and is actively maintained"
