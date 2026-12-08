@@ -314,11 +314,11 @@
   "Ruby:jmespath": {
     "language": "Ruby",
     "package": "jmespath",
-    "version": "1.6.2",
+    "version": "1.7.0",
     "license": "Apache-2.0",
     "description": "Implements JMESPath for Ruby",
     "website": "http://github.com/trevorrowe/jmespath.rb",
-    "last_verified_at": "2026-05-22",
+    "last_verified_at": "2026-12-08",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
