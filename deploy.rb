@@ -121,12 +121,49 @@ MACOS_PREFLIGHT_COMMANDS = [
   "if [ \"$(stat -f %u #{MACOS_PREFLIGHT_SCRIPT})\" != 0 ] || [ -n \"$(find #{MACOS_PREFLIGHT_SCRIPT} -perm -022)\" ]; then echo '#{MACOS_PREFLIGHT_SCRIPT} must be owned by root and writable by root only' >&2; exit 1; fi",
   "exec #{MACOS_PREFLIGHT_SCRIPT}"
 ].freeze
+MACOS_HOMEBREW = '/opt/homebrew'
+MACOS_HOMEBREW_BACKUP = '/opt/homebrew.deploy-rb'
+MACOS_HOMEBREW_FAILED = '/opt/homebrew.deploy-rb-failed'
+MACOS_BREW = "sudo -u ec2-user -H env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 #{MACOS_HOMEBREW}/bin/brew".freeze
+MACOS_OUTDATED_FILE = '/tmp/deploy-rb-outdated'
+MACOS_OUTDATED_COMMANDS = [
+  'set -e',
+  'cd /tmp',
+  "#{MACOS_BREW} update --quiet >/dev/null",
+  "pinned=\"$(#{MACOS_BREW} list --pinned)\"",
+  "#{MACOS_BREW} outdated --formula --quiet > #{MACOS_OUTDATED_FILE}",
+  "while read -r formula; do printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula\"; done < #{MACOS_OUTDATED_FILE}"
+].freeze
+MACOS_BACKUP_ERRORS = '/tmp/deploy-rb-backup.err'
+MACOS_BACKUP_COMMANDS = [
+  'set -e',
+  "rm -rf #{MACOS_HOMEBREW_BACKUP}",
+  "cp -cRp #{MACOS_HOMEBREW} #{MACOS_HOMEBREW_BACKUP} 2> #{MACOS_BACKUP_ERRORS} || true",
+  "if grep -v 'is a socket (not copied)' #{MACOS_BACKUP_ERRORS} | grep -q .; then cat #{MACOS_BACKUP_ERRORS} >&2; exit 1; fi",
+  "test -x #{MACOS_HOMEBREW_BACKUP}/bin/brew"
+].freeze
+MACOS_UPGRADE_COMMANDS = ['cd /tmp', "#{MACOS_BREW} upgrade --formula --quiet || echo 'brew upgrade left some formulas behind (pinned, or depending on a pinned formula)' >&2"].freeze
+MACOS_RESTORE_COMMANDS = ['set -e', "test -d #{MACOS_HOMEBREW_BACKUP}", "rm -rf #{MACOS_HOMEBREW_FAILED}", "mv #{MACOS_HOMEBREW} #{MACOS_HOMEBREW_FAILED}", "mv #{MACOS_HOMEBREW_BACKUP} #{MACOS_HOMEBREW}", "rm -rf #{MACOS_HOMEBREW_FAILED}"].freeze
+MACOS_BACKUP_CLEANUP_COMMANDS = ["rm -rf #{MACOS_HOMEBREW_BACKUP}"].freeze
+MACOS_HEALTHCHECK_SCRIPT = '/usr/local/libexec/deploy-rb-healthcheck'
+MACOS_HEALTHCHECK_PRESENT_COMMANDS = [
+  "test -e #{MACOS_HEALTHCHECK_SCRIPT} || { echo '#{MACOS_HEALTHCHECK_SCRIPT} is missing: install it before updating the packages' >&2; exit 2; }",
+  "if [ \"$(stat -f %u #{MACOS_HEALTHCHECK_SCRIPT})\" != 0 ] || [ -n \"$(find #{MACOS_HEALTHCHECK_SCRIPT} -perm -022)\" ]; then echo '#{MACOS_HEALTHCHECK_SCRIPT} must be owned by root and writable by root only' >&2; exit 1; fi",
+  "test -x #{MACOS_HEALTHCHECK_SCRIPT} || { echo '#{MACOS_HEALTHCHECK_SCRIPT} is not executable' >&2; exit 1; }"
+].freeze
+MACOS_HEALTHCHECK_COMMANDS = (MACOS_HEALTHCHECK_PRESENT_COMMANDS + ["exec #{MACOS_HEALTHCHECK_SCRIPT}"]).freeze
+MACOS_HEALTHCHECK_ATTEMPTS = 20
+MACOS_HEALTHCHECK_INTERVAL = 30
+MACOS_HEALTHCHECK_SSM_ATTEMPTS = 90
+FORMULA_NAME = %r{\A[\w@+.-]+(?:/[\w@+.-]+)*\z}
+PACKAGE_POLL_ATTEMPTS = 360
 MACOS_INIT_HISTORY = '/usr/local/aws/ec2-macos-init/instances/%<instance_id>s/history.json'
 MACOS_INIT_LOG = '/var/log/amazon/ec2/ec2-macos-init.log'
 MACOS_INIT_CHECK_EVERY = 6
 ROOT_VOLUME_TIMEOUT = 3600
 MACOS_BOOTSTRAP_TIMEOUT = 7200
 ROOT_VOLUME_FAILURE_STATES = %w[failing failed failed-detached].freeze
+UPDATE_CONFLICTS = %i[replace-root-volume reset-instances redeploy-latest patch-standalone resize create_ami_only type lambda_publish_version ami].freeze
 REPLACE_CONFLICTS = %i[reset-instances redeploy-latest patch-standalone resize create_ami_only type lambda_publish_version].freeze
 NO_STACK_UPDATES = 'No updates are to be performed'
 ASG_BASELINE_TAG = 'deploy-rb:rollout-baseline'
@@ -1887,6 +1924,122 @@ def replace_root_volume(options)
   notify(:deploy_succeeded)
 end
 
+def command_error(invocation)
+  "#{invocation.status}, #{invocation.response_code}: #{invocation.standard_error_content.to_s.strip.lines.last(3).join.strip}"
+end
+
+def macos_command(ssm, instance_id, commands, comment, **wait)
+  invocation = run_standalone_command(ssm, instance_id, commands, comment, **wait)
+  return invocation if invocation.status == 'Success'
+
+  raise("'#{comment}' failed on #{instance_id} (#{command_error(invocation)})")
+end
+
+def outdated_formulas(ssm, instance_id)
+  invocation = macos_command(ssm, instance_id, MACOS_OUTDATED_COMMANDS, 'deploy.rb: list the outdated Homebrew formulas', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+  invocation.standard_output_content.to_s.lines.map(&:strip).grep(FORMULA_NAME)
+end
+
+def check_package_healthcheck(ssm, standalone)
+  instance_id, name = standalone
+  invocation = run_standalone_command(ssm, instance_id, MACOS_HEALTHCHECK_PRESENT_COMMANDS, 'deploy.rb: check the health check script')
+  return if invocation.status == 'Success'
+
+  raise(PreflightError, "#{name} cannot be checked after a package update (#{command_error(invocation)})")
+end
+
+def wait_for_package_health(ssm, standalone)
+  instance_id, name = standalone
+  error = nil
+
+  MACOS_HEALTHCHECK_ATTEMPTS.times do |attempt|
+    sleep(MACOS_HEALTHCHECK_INTERVAL) if attempt.nonzero?
+    invocation = run_standalone_command(ssm, instance_id, MACOS_HEALTHCHECK_COMMANDS, 'deploy.rb: health check after the package update', max_attempts: MACOS_HEALTHCHECK_SSM_ATTEMPTS)
+    return log("#{name} passed #{MACOS_HEALTHCHECK_SCRIPT}.") if invocation.status == 'Success'
+
+    error = command_error(invocation)
+    log("#{name} does not pass #{MACOS_HEALTHCHECK_SCRIPT} yet (#{error})")
+  end
+
+  raise("#{name} still fails #{MACOS_HEALTHCHECK_SCRIPT} after #{MACOS_HEALTHCHECK_ATTEMPTS} attempts (#{error})")
+end
+
+def restart_and_check(ssm, standalone, previous)
+  log("Redeploying #{previous.deployment_id} on #{standalone.last} to restart it on the new formulas...")
+  redeploy_latest(standalone, AmiJob.new(MACOS_INSTANCE, standalone.last, redeployment: previous))
+  wait_for_package_health(ssm, standalone)
+end
+
+def upgrade_and_check(ssm, standalone, previous)
+  instance_id, name = standalone
+  log("Upgrading the Homebrew formulas of #{name}...")
+  invocation = macos_command(ssm, instance_id, MACOS_UPGRADE_COMMANDS, 'deploy.rb: upgrade the Homebrew formulas', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+  warnings = invocation.standard_error_content.to_s.strip
+  log_warn(warnings.lines.last(3).join.strip) unless warnings.empty?
+  restart_and_check(ssm, standalone, previous)
+end
+
+def roll_back_packages(ssm, standalone, previous, error)
+  instance_id, name = standalone
+  log_warn("Package update failed: #{error.message}")
+  notify(:rollback_started, error: error.message)
+
+  begin
+    macos_command(ssm, instance_id, MACOS_RESTORE_COMMANDS, 'deploy.rb: restore the Homebrew backup', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+    restart_and_check(ssm, standalone, previous)
+  rescue StandardError => e
+    notify(:rollback_failed, error: error.message, rollback_error: e.message)
+    raise(DeployErrors::NeedsHuman, "Package update failed (#{error.message}) and so did restoring #{MACOS_HOMEBREW} on #{name} (#{e.message}): check the instance.")
+  end
+
+  notify(:rollback_done, error: error.message)
+  raise(DeployErrors::RolledBack, "Package update failed and #{name} is back on its previous Homebrew formulas: #{error.message}")
+end
+
+def remove_homebrew_backup(ssm, instance_id)
+  macos_command(ssm, instance_id, MACOS_BACKUP_CLEANUP_COMMANDS, 'deploy.rb: remove the Homebrew backup', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+rescue StandardError => e
+  log_warn("Could not remove #{MACOS_HOMEBREW_BACKUP} (#{e.message}): delete it once it is no longer needed.")
+end
+
+def plan_package_update(ssm, standalone, options)
+  check_for_other_deploys([MACOS_CODEDEPLOY_APPLICATION], { MACOS_CODEDEPLOY_APPLICATION => standalone }, nil, options)
+  previous = find_redeployment({ codedeploy: Aws::CodeDeploy::Client.new, ec2: Aws::EC2::Client.new }, MACOS_CODEDEPLOY_APPLICATION, standalone, options)
+  raise(PreflightError, "No #{MACOS_CODEDEPLOY_APPLICATION} deployment to restart #{standalone.last} with") if previous.nil? && !dry_run?(options)
+
+  run_root_volume_preflight(standalone)
+  check_package_healthcheck(ssm, standalone)
+  previous
+end
+
+def update_packages(options)
+  ssm = Aws::SSM::Client.new
+  standalone = find_standalone_instance(Aws::EC2::Resource.new, options)
+  instance_id, name = standalone
+  state = describe_instance(Aws::EC2::Client.new, instance_id).state.name
+  raise(PreflightError, "#{name} is #{state}: start it before updating its packages") unless state == 'running'
+
+  outdated = outdated_formulas(ssm, instance_id)
+  return log("#{name} has no outdated Homebrew formula: nothing to update.") if outdated.empty?
+
+  log("#{name} has #{outdated.length} outdated Homebrew formulas: #{outdated.join(', ')}")
+  previous = plan_package_update(ssm, standalone, options)
+  return log("DRY RUN: a real run would back up #{MACOS_HOMEBREW} on #{name}, upgrade #{outdated.join(', ')}, redeploy #{previous&.deployment_id || 'the latest deployment'} and run #{MACOS_HEALTHCHECK_SCRIPT}, restoring the backup if any step fails.") if dry_run?(options)
+
+  macos_command(ssm, instance_id, MACOS_BACKUP_COMMANDS, 'deploy.rb: back up Homebrew', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+
+  begin
+    upgrade_and_check(ssm, standalone, previous)
+  rescue StandardError => e
+    raise if options[:'skip-rollback']
+
+    roll_back_packages(ssm, standalone, previous, e)
+  end
+
+  remove_homebrew_backup(ssm, instance_id)
+  notify(:deploy_succeeded, upgraded: outdated)
+end
+
 def resize_standalone(standalone, job)
   instance_id, name = standalone
   job.update(state: 'resizing', name: "#{name} to #{job.resize[:to]}", resized: true)
@@ -2098,7 +2251,15 @@ def run_deployment(options)
     return
   end
 
-  with_deploy_lock(options) { options[:'replace-root-volume'] ? replace_root_volume(options) : deploy_instances(options) }
+  with_deploy_lock(options) do
+    if options[:'update-packages']
+      update_packages(options)
+    elsif options[:'replace-root-volume']
+      replace_root_volume(options)
+    else
+      deploy_instances(options)
+    end
+  end
 end
 
 def parse_ami_list(value)
@@ -2671,6 +2832,14 @@ def replace_option_error(options, names)
   "--replace-root-volume cannot be used with --#{conflicts.join(', --')}" unless conflicts.empty?
 end
 
+def update_option_error(options, names)
+  return unless options[:'update-packages']
+  return "--update-packages works on --instance #{MACOS_INSTANCE} only" unless names == [MACOS_INSTANCE]
+
+  conflicts = UPDATE_CONFLICTS.select { |key| options[key] }
+  "--update-packages cannot be used with --#{conflicts.join(', --')}" unless conflicts.empty?
+end
+
 def plugin_option_error(options)
   unknown = Array(options[:'disable-plugins']) - Plugins.available - ['all']
   "--disable-plugins: unknown #{unknown.join(', ')} (available: all, #{Plugins.available.join(', ')})" unless unknown.empty?
@@ -2681,7 +2850,7 @@ def instance_list_error(options, names)
   return "--ami has #{parse_ami_list(options[:ami]).length} value(s) but --instance has #{names.length}; use none to build an AMI for an instance" if options[:ami] && parse_ami_list(options[:ami]).length != names.length
   return '--type cannot be used with more than one instance' if names.length > 1 && options[:type]
 
-  reset_option_error(options, names) || replace_option_error(options, names) || plugin_option_error(options)
+  reset_option_error(options, names) || replace_option_error(options, names) || update_option_error(options, names) || plugin_option_error(options)
 end
 
 def validate_instance_list!(options)
@@ -2709,6 +2878,7 @@ def parse_deploy_options(argv = ARGV)
       opts.on('--patch-standalone', 'Install the pending updates on each standalone instance, rebooting it when they need it, before the redeploy and AMI')
       opts.on('--redeploy-latest', 'Rerun the latest successful user-triggered CodeDeploy deployment on each standalone instance before its AMI')
       opts.on('--replace-root-volume', "Replace the root volume of the #{MACOS_INSTANCE} standalone instance with --ami or the newest AMI of its macOS version, then redeploy")
+      opts.on('--update-packages', "Upgrade the outdated Homebrew formulas of the #{MACOS_INSTANCE} standalone instance, redeploy and run its health check, restoring Homebrew when it fails")
       opts.on('--reset-instances', 'Recreate the standalone instances first; --instance is then optional')
       opts.on('--resize instance_type', String, 'Resize the standalone instances for the redeploy and AMI, then put them back')
       opts.on('--sequential_rollout')

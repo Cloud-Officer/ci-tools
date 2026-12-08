@@ -14,12 +14,13 @@ module DeployPermissions
   LOCK = %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter].freeze
   ROLLBACK = %w[autoscaling:TerminateInstanceInAutoScalingGroup].freeze
   INSTANCE_HEALTH = %w[ssm:SendCommand ssm:GetCommandInvocation].freeze
+  PACKAGES = %w[ec2:DescribeInstances ssm:GetCommandInvocation ssm:SendCommand].freeze
   ROOT_VOLUME = %w[ec2:CreateReplaceRootVolumeTask ec2:CreateTags ec2:DeleteVolume ec2:DescribeImages ec2:DescribeInstances ec2:DescribeReplaceRootVolumeTasks ec2:DescribeTags ssm:DescribeInstanceInformation ssm:GetCommandInvocation ssm:SendCommand].freeze
 
   USER_ARN = %r{\Aarn:[^:]+:iam::\d+:user/}
   ASSUMED_ROLE_ARN = %r{\Aarn:(?<partition>[^:]+):sts::(?<account>\d+):assumed-role/(?<role>[^/]+)/}
   SIMULATION_BATCH_SIZE = 50
-  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :PATCH, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :ROOT_VOLUME, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
+  private_constant :LAMBDA, :AMI, :OTHER_DEPLOYS, :STACK, :ROLLOUT, :LOAD_BALANCER, :REDEPLOY, :RESIZE, :PATCH, :LOCK, :ROLLBACK, :INSTANCE_HEALTH, :PACKAGES, :ROOT_VOLUME, :USER_ARN, :ASSUMED_ROLE_ARN, :SIMULATION_BATCH_SIZE
 
   module_function
 
@@ -28,6 +29,7 @@ module DeployPermissions
 
     needs = {}
     needs[:'holding the deploy lock'] = LOCK unless options[:'skip-lock']
+    return needs.merge(package_needs(options)) if options[:'update-packages']
     return needs.merge(root_volume_needs(options)) if options[:'replace-root-volume']
 
     needs[:'recreating the standalone instances'] = STACK if options[:'reset-instances']
@@ -47,6 +49,12 @@ module DeployPermissions
 
   def root_volume_needs(options)
     needs = { 'replacing the root volume': ROOT_VOLUME, 'redeploying the standalone instances': REDEPLOY }
+    needs[:'looking for other deploys'] = OTHER_DEPLOYS unless options[:'skip-other-deploy-check']
+    needs
+  end
+
+  def package_needs(options)
+    needs = { 'updating the packages': PACKAGES, 'redeploying the standalone instances': REDEPLOY }
     needs[:'looking for other deploys'] = OTHER_DEPLOYS unless options[:'skip-other-deploy-check']
     needs
   end
