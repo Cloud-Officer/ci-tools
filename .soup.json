@@ -38,11 +38,11 @@
   "Ruby:aws-partitions": {
     "language": "Ruby",
     "package": "aws-partitions",
-    "version": "1.1317.0",
+    "version": "1.1319.0",
     "license": "Apache-2.0",
     "description": "Provides interfaces to enumerate AWS partitions, regions, and services.",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-08",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -62,11 +62,11 @@
   "Ruby:aws-sdk-cloudformation": {
     "language": "Ruby",
     "package": "aws-sdk-cloudformation",
-    "version": "1.176.0",
+    "version": "1.177.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for AWS CloudFormation",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -122,11 +122,11 @@
   "Ruby:aws-sdk-ec2": {
     "language": "Ruby",
     "package": "aws-sdk-ec2",
-    "version": "1.677.0",
+    "version": "1.678.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Amazon Elastic Compute Cloud (Amazon EC2)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -134,11 +134,11 @@
   "Ruby:aws-sdk-elasticloadbalancingv2": {
     "language": "Ruby",
     "package": "aws-sdk-elasticloadbalancingv2",
-    "version": "1.173.0",
+    "version": "1.174.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Elastic Load Balancing (Elastic Load Balancing v2)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -170,11 +170,11 @@
   "Ruby:aws-sdk-lambda": {
     "language": "Ruby",
     "package": "aws-sdk-lambda",
-    "version": "1.217.0",
+    "version": "1.219.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for AWS Lambda",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -494,11 +494,11 @@
   "Ruby:rexml": {
     "language": "Ruby",
     "package": "rexml",
-    "version": "3.4.6",
+    "version": "3.4.7",
     "license": "BSD-2-Clause",
     "description": "An XML toolkit for Ruby",
     "website": "https://github.com/ruby/rexml",
-    "last_verified_at": "2026-12-08",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -710,11 +710,11 @@
   "Ruby:webmock": {
     "language": "Ruby",
     "package": "webmock",
-    "version": "4.4.0",
+    "version": "4.4.1",
     "license": "MIT",
     "description": "WebMock allows stubbing HTTP requests and setting expectations on HTTP requests.",
     "website": "https://github.com/bblimke/webmock",
-    "last_verified_at": "2026-12-08",
+    "last_verified_at": "2026-12-09",
     "risk_level": "Low",
     "requirements": "Stub HTTP requests in the RSpec suite",
     "verification_reasoning": "Standard Ruby HTTP stubbing library, integrates directly with RSpec and is actively maintained"
