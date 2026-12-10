@@ -105,6 +105,7 @@ PATCH_COMMANDS = [
   'cat /proc/sys/kernel/random/boot_id',
   "test ! -f /var/run/reboot-required || exit #{REBOOT_REQUIRED_CODE}"
 ].freeze
+PACKAGE_ACTIONS = %w[install upgrade remove].freeze
 READY_COMMANDS = ['cat /proc/sys/kernel/random/boot_id', 'service codedeploy-agent status >/dev/null'].freeze
 TAG_REMOVAL_CHECKS = 6
 TAG_REMOVAL_INTERVAL = 5
@@ -1725,6 +1726,70 @@ def patch_standalone(standalone, job)
   job.update(name: name)
 end
 
+def package_changes_commands(since)
+  [
+    "since=\"$(date -d @#{since.strftime('%s')} '+%F %T')\"",
+    %q(zcat -f /var/log/dpkg.log* 2>/dev/null | awk -v since="${since}" '($3 == "install" || $3 == "upgrade" || $3 == "remove") && ($1 " " $2) >= since { print $1, $2, $3, $4, $5, $6 }' | sort)
+  ]
+end
+
+def package_version(value)
+  value unless value.nil? || value == '<none>'
+end
+
+def parse_package_changes(output)
+  changes =
+    output.to_s.lines.each_with_object({}) do |line, found|
+      _date, _time, action, package, from, to = line.split
+      next unless PACKAGE_ACTIONS.include?(action) && package
+
+      name = package.split(':').first
+      found[name] = { name: name, from: found.key?(name) ? found[name][:from] : package_version(from), to: package_version(to) }
+    end
+  changes.values.reject { |change| change[:from] == change[:to] }
+end
+
+def package_changes(instance_id, since)
+  invocation = run_standalone_command(Aws::SSM::Client.new, instance_id, package_changes_commands(since), 'deploy.rb: list the package changes since the previous AMI')
+  raise("listing the package changes of #{instance_id} failed (#{invocation.status})") unless invocation.status == 'Success'
+
+  parse_package_changes(invocation.standard_output_content)
+end
+
+def image_created_at(ec2, image_id)
+  raise('the previous AMI is unknown') if image_id.nil?
+
+  response = with_network_retries("describing #{image_id}") { ec2.describe_images({ image_ids: [image_id] }) }
+  image = response.images.first
+  raise("#{image_id} no longer exists") if image.nil?
+
+  Time.parse(image.creation_date)
+end
+
+def previous_amis(targets, names)
+  keys = names.to_h { |name| [name, "#{targets[:ctx][:ssm_prefix]}/#{parameter_prefix_for(name)}ImageId"] }
+  response = with_network_retries('reading the current AMIs') { Aws::SSM::Client.new.get_parameters({ names: keys.values }) }
+  values = response.parameters.to_h { |parameter| [parameter.name, parameter.value] }
+  keys.transform_values { |key| values[key] }
+rescue StandardError => e
+  log_warn("Could not read the current AMIs (#{e.message}): the success notification will not name them.")
+  {}
+end
+
+def package_report(names, previous, standalones)
+  ec2 = Aws::EC2::Client.new
+  { packages: names.map { |name| { instance: name, changes: package_changes(standalones[name].first, image_created_at(ec2, previous[name])) } } }
+rescue StandardError => e
+  log_warn("Could not list the package changes (#{e.message}).")
+  { packages_error: e.message }
+end
+
+def success_details(ami_ids, previous, standalones, chores)
+  details = { amis: ami_ids.map { |name, ami_id| { instance: name, from: previous[name], to: ami_id } } }
+  patched = ami_ids.keys.select { |name| chores.dig(name, :patch) && standalones[name] }
+  patched.empty? ? details : details.merge(package_report(patched, previous, standalones))
+end
+
 def describe_instance(client, instance_id)
   response = with_network_retries("describing #{instance_id}") { client.describe_instances({ instance_ids: [instance_id] }) }
   response.reservations.first.instances.first
@@ -2306,8 +2371,9 @@ def deploy_instances(options)
       next log('Exiting now as --create_ami_only was supplied.')
     end
 
+    previous = previous_amis(targets, ami_ids.keys)
     deploy_to_targets(targets, ami_ids, options, healthchecks)
-    notify(:deploy_succeeded)
+    notify(:deploy_succeeded, **success_details(ami_ids, previous, standalones, chores))
   end
 end
 
