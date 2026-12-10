@@ -8,6 +8,7 @@ LABEL org.opencontainers.image.licenses=MIT
 
 # Set the environment variable to noninteractive to avoid prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 # Update and install dependencies
 RUN \
