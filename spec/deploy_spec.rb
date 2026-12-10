@@ -1425,6 +1425,7 @@ RSpec.describe(Deploy) do
             discover_cfn_stack_context: ctx,
             fetch_asg_mixed_parameters: { base_capacity: 0, percent_above: 100 },
             plan_instance_rollout: { new_capacity: 4, new_max: 8 },
+            previous_amis: {},
             update_stack_with_ssm_rollback: :updated,
             deploy_config: {},
             record_asg_baseline: nil,

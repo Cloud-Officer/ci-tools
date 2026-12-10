@@ -185,4 +185,92 @@ RSpec.describe(DeployPatch) do
       expect(instance_required?({ 'reset-instances': true, 'patch-standalone': true })).to(be_truthy)
     end
   end
+
+  describe '#parse_package_changes' do
+    let(:log) do
+      <<~LOG
+        2026-12-10 15:20:01 status installed openssl:arm64 3.0.13-1
+        2026-12-10 15:20:02 upgrade openssl:arm64 3.0.13-1 3.0.13-2
+        2026-12-10 15:20:03 install linux-image-7.0.0-12:arm64 <none> 7.0.0-12.12
+        2026-12-10 16:20:01 upgrade openssl:arm64 3.0.13-2 3.0.13-3
+        2026-12-10 16:20:02 remove linux-image-6.9.0-3:arm64 6.9.0-3.3 <none>
+        2026-12-10 16:20:03 install tmp-pkg:all <none> 1.0
+        2026-12-10 16:20:04 remove tmp-pkg:all 1.0 <none>
+      LOG
+    end
+
+    let(:expected) do
+      [
+        { name: 'openssl', from: '3.0.13-1', to: '3.0.13-3' },
+        { name: 'linux-image-7.0.0-12', from: nil, to: '7.0.0-12.12' },
+        { name: 'linux-image-6.9.0-3', from: '6.9.0-3.3', to: nil }
+      ]
+    end
+
+    it 'keeps each package once, from its first version to its last, and drops what cancelled out' do
+      expect(parse_package_changes(log)).to(eq(expected))
+    end
+
+    it 'returns nothing for an empty log' do
+      expect(parse_package_changes('')).to(eq([]))
+    end
+  end
+
+  describe '#package_changes' do
+    it 'reads the dpkg logs since the given time on the standalone instance', :aggregate_failures do
+      ssm.stub_responses(:get_command_invocation, { status: 'Success', response_code: 0, standard_output_content: "2026-12-10 15:20:02 upgrade curl:arm64 8.1 8.2\n" })
+      expect(package_changes('i-api', Time.at(1_796_919_736))).to(eq([{ name: 'curl', from: '8.1', to: '8.2' }]))
+      expect(sent_commands.first.join("\n")).to(include('date -d @1796919736', 'zcat -f /var/log/dpkg.log*'))
+    end
+
+    it 'fails when the command fails' do
+      ssm.stub_responses(:get_command_invocation, { status: 'Failed', response_code: 1 })
+      expect { package_changes('i-api', Time.at(0)) }
+        .to(raise_error(/listing the package changes of i-api failed \(Failed\)/))
+    end
+  end
+
+  describe '#success_details' do
+    let(:previous)    { by_name(api: 'ami-old', worker: 'ami-old-worker')                      }
+    let(:ami_ids)     { by_name(api: 'ami-new', worker: 'ami-new-worker')                      }
+    let(:standalones) { by_name(api: standalone, worker: %w[i-worker worker-beta1-standalone]) }
+
+    before { ec2.stub_responses(:describe_images, { images: [{ image_id: 'ami-old', creation_date: '2026-12-10T15:00:00.000Z' }] }) }
+
+    it 'names the AMIs without packages when nothing was patched' do
+      expect(success_details(ami_ids, previous, standalones, {})).to(
+        eq({ amis: [{ instance: 'api', from: 'ami-old', to: 'ami-new' }, { instance: 'worker', from: 'ami-old-worker', to: 'ami-new-worker' }] })
+      )
+    end
+
+    it 'adds the package changes of each patched instance', :aggregate_failures do
+      ssm.stub_responses(:get_command_invocation, { status: 'Success', response_code: 0, standard_output_content: "2026-12-10 15:20:02 upgrade curl:arm64 8.1 8.2\n" })
+      details = success_details(ami_ids, previous, standalones, by_name(api: { patch: true }))
+      expect(details[:packages]).to(eq([{ instance: 'api', changes: [{ name: 'curl', from: '8.1', to: '8.2' }] }]))
+      expect(sent_commands.first.join).to(include("date -d @#{Time.utc(2026, 12, 10, 15).to_i}"))
+    end
+
+    it 'reports a failure to list the packages without failing' do
+      allow(self).to(receive(:log_warn))
+      details = success_details(ami_ids, by_name(api: nil), standalones, by_name(api: { patch: true }))
+      expect(details).to(include(packages_error: 'the previous AMI is unknown'))
+    end
+  end
+
+  describe '#previous_amis' do
+    let(:targets) { { ctx: { ssm_prefix: '/beta/2' } } }
+
+    it 'reads the image parameter of each instance', :aggregate_failures do
+      ssm.stub_responses(:get_parameters, { parameters: [{ name: '/beta/2/APIImageId', value: 'ami-old' }] })
+      expect(previous_amis(targets, %w[api worker])).to(eq(by_name(api: 'ami-old', worker: nil)))
+      expect(requests(ssm, :get_parameters).first[:names]).to(eq(%w[/beta/2/APIImageId /beta/2/WorkerImageId]))
+    end
+
+    it 'gives up quietly when SSM fails', :aggregate_failures do
+      ssm.stub_responses(:get_parameters, 'AccessDeniedException')
+      allow(self).to(receive(:log_warn))
+      expect(previous_amis(targets, ['api'])).to(eq({}))
+      expect(self).to(have_received(:log_warn).with(/Could not read the current AMIs/))
+    end
+  end
 end
