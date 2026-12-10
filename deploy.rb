@@ -37,6 +37,8 @@ require_relative 'lib/plugins'
 require_relative 'lib/run_log'
 require_relative 'lib/tee_output'
 
+Encoding.default_external = Encoding::UTF_8
+
 # Timing constants for polling and warmup periods
 POLL_INTERVAL = 15      # Seconds between status checks
 MAX_POLL_ATTEMPTS = 120 # Max polling attempts (30 minutes at 15-second intervals)
