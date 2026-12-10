@@ -710,11 +710,11 @@
   "Ruby:webmock": {
     "language": "Ruby",
     "package": "webmock",
-    "version": "4.4.1",
+    "version": "5.0.0",
     "license": "MIT",
     "description": "WebMock allows stubbing HTTP requests and setting expectations on HTTP requests.",
     "website": "https://github.com/bblimke/webmock",
-    "last_verified_at": "2026-12-09",
+    "last_verified_at": "2026-12-10",
     "risk_level": "Low",
     "requirements": "Stub HTTP requests in the RSpec suite",
     "verification_reasoning": "Standard Ruby HTTP stubbing library, integrates directly with RSpec and is actively maintained"
