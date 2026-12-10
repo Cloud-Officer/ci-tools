@@ -133,8 +133,8 @@ MACOS_OUTDATED_COMMANDS = [
   'cd /tmp',
   "#{MACOS_BREW} update --quiet >/dev/null",
   "pinned=\"$(#{MACOS_BREW} list --pinned)\"",
-  "outdated=\"$(#{MACOS_BREW} outdated --formula --quiet)\"",
-  "printf '%s\\n' \"$outdated\" | while read -r formula; do [ -z \"$formula\" ] || printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula\"; done"
+  "outdated=\"$(#{MACOS_BREW} outdated --formula --verbose)\"",
+  "printf '%s\\n' \"$outdated\" | while read -r formula versions; do [ -z \"$formula\" ] || printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula $versions\"; done"
 ].freeze
 MACOS_BACKUP_COMMANDS = [
   'set -e',
@@ -156,7 +156,7 @@ MACOS_HEALTHCHECK_COMMANDS = (MACOS_HEALTHCHECK_PRESENT_COMMANDS + ["exec #{MACO
 MACOS_HEALTHCHECK_ATTEMPTS = 20
 MACOS_HEALTHCHECK_INTERVAL = 30
 MACOS_HEALTHCHECK_SSM_ATTEMPTS = 90
-FORMULA_NAME = %r{\A[\w@+.-]+(?:/[\w@+.-]+)*\z}
+OUTDATED_FORMULA = %r{\A(?<name>[\w@+.-]+(?:/[\w@+.-]+)*) \((?<from>[^)]+)\) [<!=]+ (?<to>\S+)\z}
 PACKAGE_POLL_ATTEMPTS = 360
 MACOS_INIT_HISTORY = '/usr/local/aws/ec2-macos-init/instances/%<instance_id>s/history.json'
 MACOS_INIT_LOG = '/var/log/amazon/ec2/ec2-macos-init.log'
@@ -2002,7 +2002,15 @@ end
 
 def outdated_formulas(ssm, instance_id)
   invocation = macos_command(ssm, instance_id, MACOS_OUTDATED_COMMANDS, 'deploy.rb: list the outdated Homebrew formulas', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
-  invocation.standard_output_content.to_s.lines.map(&:strip).grep(FORMULA_NAME)
+  invocation.standard_output_content.to_s.lines.filter_map { |line| parse_outdated_formula(line.strip) }
+end
+
+def parse_outdated_formula(line)
+  match = line.match(OUTDATED_FORMULA)
+  return if match.nil?
+
+  installed = match[:from].split(',').map(&:strip)
+  { name: match[:name], from: installed.max_by { |version| version.scan(/\d+/).map { |part| Integer(part, 10) } }, to: match[:to] }
 end
 
 def check_package_healthcheck(ssm, standalone)
@@ -2087,9 +2095,11 @@ def update_packages(options)
   outdated = outdated_formulas(ssm, instance_id)
   return log("#{name} has no outdated Homebrew formula: nothing to update.") if outdated.empty?
 
-  log("#{name} has #{outdated.length} outdated Homebrew formulas: #{outdated.join(', ')}")
+  changes = outdated.map { |formula| "#{formula[:name]} #{formula[:from]} -> #{formula[:to]}" }
+  names = outdated.map { |formula| formula[:name] }
+  log("#{name} has #{outdated.length} outdated Homebrew formulas: #{changes.join(', ')}")
   previous = plan_package_update(ssm, standalone, options)
-  return log("DRY RUN: a real run would back up #{MACOS_HOMEBREW} on #{name}, upgrade #{outdated.join(', ')}, redeploy #{previous&.deployment_id || 'the latest deployment'} and run #{MACOS_HEALTHCHECK_SCRIPT}, restoring the backup if any step fails.") if dry_run?(options)
+  return log("DRY RUN: a real run would back up #{MACOS_HOMEBREW} on #{name}, upgrade #{names.join(', ')}, redeploy #{previous&.deployment_id || 'the latest deployment'} and run #{MACOS_HEALTHCHECK_SCRIPT}, restoring the backup if any step fails.") if dry_run?(options)
 
   macos_command(ssm, instance_id, MACOS_BACKUP_COMMANDS, 'deploy.rb: back up Homebrew', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
 

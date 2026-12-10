@@ -59,7 +59,7 @@ RSpec.describe(DeployPackages) do
   def outdated(*formulas)
     results['deploy.rb: list the outdated Homebrew formulas'] = [
       'Success',
-      formulas.map { |formula| "#{formula}\n" }
+      formulas.map { |formula| "#{formula} (1.0) < 1.1\n" }
               .join
     ]
   end
@@ -93,7 +93,7 @@ RSpec.describe(DeployPackages) do
       outdated('openssl@3')
       health('Success')
       outcome
-      expect(events).to(eq([[:deploy_succeeded, { upgraded: ['openssl@3'] }]]))
+      expect(events).to(eq([[:deploy_succeeded, { upgraded: [{ name: 'openssl@3', from: '1.0', to: '1.1' }] }]]))
     end
 
     it 'restarts the worker with the latest deployment' do
@@ -110,10 +110,10 @@ RSpec.describe(DeployPackages) do
     end
 
     it 'ignores lines that are not formula names' do
-      results['deploy.rb: list the outdated Homebrew formulas'] = ['Success', "==> Updating Homebrew...\nzlib\n"]
+      results['deploy.rb: list the outdated Homebrew formulas'] = ['Success', "==> Updating Homebrew...\nzlib (1.3.1) < 1.3.2\n"]
       health('Success')
       outcome
-      expect(events.last).to(eq([:deploy_succeeded, { upgraded: ['zlib'] }]))
+      expect(events.last).to(eq([:deploy_succeeded, { upgraded: [{ name: 'zlib', from: '1.3.1', to: '1.3.2' }] }]))
     end
 
     it 'refuses a stopped Mac' do
@@ -241,6 +241,24 @@ RSpec.describe(DeployPackages) do
       allow(self).to(receive(:update_packages))
       quietly { run_deployment(options) }
       expect(self).to(have_received(:update_packages).with(options))
+    end
+  end
+
+  describe '#parse_outdated_formula' do
+    it 'reads the installed and latest versions' do
+      expect(parse_outdated_formula('openssl@3 (3.6.0) < 3.6.1')).to(eq({ name: 'openssl@3', from: '3.6.0', to: '3.6.1' }))
+    end
+
+    it 'keeps the highest of several installed versions' do
+      expect(parse_outdated_formula('php (8.5.12_1, 8.10.0, 8.6.0) < 8.10.1')).to(eq({ name: 'php', from: '8.10.0', to: '8.10.1' }))
+    end
+
+    it 'reads a formula whose version differs without being lower' do
+      expect(parse_outdated_formula('node (25.2.0) != 25.2.1')).to(eq({ name: 'node', from: '25.2.0', to: '25.2.1' }))
+    end
+
+    it 'ignores lines that are not outdated formulas' do
+      expect(['==> Updating Homebrew...', 'zlib', ''].map { |line| parse_outdated_formula(line) }).to(all(be_nil))
     end
   end
 end
