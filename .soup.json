@@ -38,11 +38,11 @@
   "Ruby:aws-partitions": {
     "language": "Ruby",
     "package": "aws-partitions",
-    "version": "1.1320.0",
+    "version": "1.1322.0",
     "license": "Apache-2.0",
     "description": "Provides interfaces to enumerate AWS partitions, regions, and services.",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-14",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -86,11 +86,11 @@
   "Ruby:aws-sdk-cloudwatchlogs": {
     "language": "Ruby",
     "package": "aws-sdk-cloudwatchlogs",
-    "version": "1.181.0",
+    "version": "1.182.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Amazon CloudWatch Logs",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-14",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -122,11 +122,11 @@
   "Ruby:aws-sdk-ec2": {
     "language": "Ruby",
     "package": "aws-sdk-ec2",
-    "version": "1.680.0",
+    "version": "1.681.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Amazon Elastic Compute Cloud (Amazon EC2)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-14",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -170,11 +170,11 @@
   "Ruby:aws-sdk-lambda": {
     "language": "Ruby",
     "package": "aws-sdk-lambda",
-    "version": "1.220.0",
+    "version": "1.221.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for AWS Lambda",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-14",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -182,11 +182,11 @@
   "Ruby:aws-sdk-sns": {
     "language": "Ruby",
     "package": "aws-sdk-sns",
-    "version": "1.134.0",
+    "version": "1.135.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Amazon Simple Notification Service (Amazon SNS)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -194,11 +194,11 @@
   "Ruby:aws-sdk-ssm": {
     "language": "Ruby",
     "package": "aws-sdk-ssm",
-    "version": "1.238.0",
+    "version": "1.239.0",
     "license": "Apache-2.0",
     "description": "Official AWS Ruby gem for Amazon Simple Systems Manager (SSM) (Amazon SSM)",
     "website": "https://github.com/aws/aws-sdk-ruby",
-    "last_verified_at": "2026-12-05",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Access AWS services",
     "verification_reasoning": "Official AWS Ruby SDK"
@@ -326,11 +326,11 @@
   "Ruby:json": {
     "language": "Ruby",
     "package": "json",
-    "version": "3.3.0",
+    "version": "3.3.1",
     "license": "Ruby",
     "description": "A JSON implementation as a JRuby extension.",
     "website": "https://github.com/ruby/json",
-    "last_verified_at": "2026-12-14",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
@@ -494,11 +494,11 @@
   "Ruby:rexml": {
     "language": "Ruby",
     "package": "rexml",
-    "version": "3.4.7",
+    "version": "3.4.8",
     "license": "BSD-2-Clause",
     "description": "An XML toolkit for Ruby",
     "website": "https://github.com/ruby/rexml",
-    "last_verified_at": "2026-12-09",
+    "last_verified_at": "2026-12-16",
     "risk_level": "Low",
     "requirements": "Dependency",
     "verification_reasoning": "Dependency"
