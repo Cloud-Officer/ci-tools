@@ -146,6 +146,17 @@ MACOS_BACKUP_COMMANDS = [
 MACOS_UPGRADE_COMMANDS = ['cd /tmp', "#{MACOS_BREW} upgrade --formula --quiet || echo 'brew upgrade left some formulas behind (pinned, or depending on a pinned formula)' >&2"].freeze
 MACOS_RESTORE_COMMANDS = ['set -e', "test -d #{MACOS_HOMEBREW_BACKUP}", "rm -rf #{MACOS_HOMEBREW_FAILED}", "mv #{MACOS_HOMEBREW} #{MACOS_HOMEBREW_FAILED}", "mv #{MACOS_HOMEBREW_BACKUP} #{MACOS_HOMEBREW}", "rm -rf #{MACOS_HOMEBREW_FAILED}"].freeze
 MACOS_BACKUP_CLEANUP_COMMANDS = ["rm -rf #{MACOS_HOMEBREW_BACKUP}"].freeze
+MACOS_FROZEN_FORMULAS = '/var/db/deploy-rb.frozen-formulas'
+MACOS_FREEZE_COMMANDS = [
+  'set -e',
+  'cd /tmp',
+  "pinned=\"$(#{MACOS_BREW} list --pinned)\"",
+  "#{MACOS_BREW} list --formula -1 | while read -r formula; do printf '%s\\n' \"$pinned\" | grep -qxF \"$formula\" || echo \"$formula\"; done > #{MACOS_FROZEN_FORMULAS}",
+  "test ! -s #{MACOS_FROZEN_FORMULAS} || xargs #{MACOS_BREW} pin < #{MACOS_FROZEN_FORMULAS}"
+].freeze
+MACOS_THAW_COMMANDS = ['cd /tmp', "test ! -s #{MACOS_FROZEN_FORMULAS} || xargs #{MACOS_BREW} unpin < #{MACOS_FROZEN_FORMULAS} || true", "rm -f #{MACOS_FROZEN_FORMULAS}"].freeze
+MACOS_BOOT_COMMANDS = ['sysctl -n kern.bootsessionuuid'].freeze
+MACOS_READY_COMMANDS = (MACOS_BOOT_COMMANDS + ['pgrep -qf codedeploy-agent']).freeze
 MACOS_HEALTHCHECK_SCRIPT = '/usr/local/libexec/deploy-rb-healthcheck'
 MACOS_HEALTHCHECK_PRESENT_COMMANDS = [
   "test -e #{MACOS_HEALTHCHECK_SCRIPT} || { echo '#{MACOS_HEALTHCHECK_SCRIPT} is missing: install it before updating the packages' >&2; exit 2; }",
@@ -1693,14 +1704,14 @@ def install_updates(ssm, instance_id)
   raise("Updating #{instance_id} failed (#{invocation.status}, #{invocation.response_code}): #{invocation.standard_error_content.to_s.strip.lines.last(3).join.strip}")
 end
 
-def rebooted_and_ready?(ssm, instance_id, previous_boot)
-  invocation = run_standalone_command(ssm, instance_id, READY_COMMANDS, 'deploy.rb: wait for the reboot and the CodeDeploy agent')
+def rebooted_and_ready?(ssm, instance_id, previous_boot, ready_commands = READY_COMMANDS)
+  invocation = run_standalone_command(ssm, instance_id, ready_commands, 'deploy.rb: wait for the reboot and the CodeDeploy agent')
   invocation.status == 'Success' && boot_id(invocation) != previous_boot
 rescue Aws::SSM::Errors::InvalidInstanceId, RuntimeError
   false
 end
 
-def reboot_standalone(ssm, instance_id, previous_boot)
+def reboot_standalone(ssm, instance_id, previous_boot, ready_commands = READY_COMMANDS)
   client = Aws::EC2::Client.new
   started = Time.now
   deadline = started + PATCH_TIMEOUT
@@ -1708,7 +1719,7 @@ def reboot_standalone(ssm, instance_id, previous_boot)
   wait_for_instance_state(client, instance_id, 'running', deadline)
   wait_for_ssm_online(instance_id, started, deadline)
 
-  until rebooted_and_ready?(ssm, instance_id, previous_boot)
+  until rebooted_and_ready?(ssm, instance_id, previous_boot, ready_commands)
     raise("Timed out waiting for #{instance_id} to come back from its reboot with the CodeDeploy agent running") if Time.now > deadline
 
     sleep(AMI_POLL_INTERVAL)
@@ -1951,9 +1962,9 @@ def plan_root_volume(client, standalone, options)
   { current: current_root_image(instance), image_id: requested_amis(options, [MACOS_INSTANCE])[MACOS_INSTANCE] || latest_macos_image(client, instance), old_volume: old_volume }
 end
 
-def run_root_volume_preflight(standalone)
+def run_root_volume_preflight(standalone, purpose = 'the root volume replacement')
   instance_id, name = standalone
-  invocation = run_standalone_command(Aws::SSM::Client.new, instance_id, MACOS_PREFLIGHT_COMMANDS, 'deploy.rb: check before the root volume replacement')
+  invocation = run_standalone_command(Aws::SSM::Client.new, instance_id, MACOS_PREFLIGHT_COMMANDS, "deploy.rb: check before #{purpose}")
   return if invocation.status == 'Success'
 
   raise(PreflightError, "#{MACOS_PREFLIGHT_SCRIPT} failed on #{name} (#{invocation.status}, #{invocation.response_code}): #{invocation.standard_error_content.to_s.strip.lines.last(3).join.strip}")
@@ -2037,10 +2048,31 @@ def wait_for_package_health(ssm, standalone)
   raise("#{name} still fails #{MACOS_HEALTHCHECK_SCRIPT} after #{MACOS_HEALTHCHECK_ATTEMPTS} attempts (#{error})")
 end
 
+def reboot_macos(ssm, standalone)
+  instance_id, name = standalone
+  previous_boot = boot_id(macos_command(ssm, instance_id, MACOS_BOOT_COMMANDS, 'deploy.rb: read the boot session'))
+  log("Rebooting #{name} so launchd starts the application on the current formulas...")
+  reboot_standalone(ssm, instance_id, previous_boot, MACOS_READY_COMMANDS)
+end
+
+def thaw_formulas(ssm, instance_id)
+  macos_command(ssm, instance_id, MACOS_THAW_COMMANDS, 'deploy.rb: unpin the Homebrew formulas', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+rescue StandardError => e
+  log_warn("Could not unpin the formulas listed in #{MACOS_FROZEN_FORMULAS} (#{e.message}): unpin them with brew unpin.")
+end
+
 def restart_and_check(ssm, standalone, previous)
-  log("Redeploying #{previous.deployment_id} on #{standalone.last} to restart it on the new formulas...")
-  redeploy_latest(standalone, AmiJob.new(MACOS_INSTANCE, standalone.last, redeployment: previous))
-  wait_for_package_health(ssm, standalone)
+  instance_id, name = standalone
+  macos_command(ssm, instance_id, MACOS_FREEZE_COMMANDS, 'deploy.rb: pin the Homebrew formulas', max_attempts: PACKAGE_POLL_ATTEMPTS, interval: AMI_POLL_INTERVAL)
+
+  begin
+    reboot_macos(ssm, standalone)
+    log("Redeploying #{previous.deployment_id} on #{name} to restart it on the current formulas...")
+    redeploy_latest(standalone, AmiJob.new(MACOS_INSTANCE, name, redeployment: previous))
+    wait_for_package_health(ssm, standalone)
+  ensure
+    thaw_formulas(ssm, instance_id)
+  end
 end
 
 def upgrade_and_check(ssm, standalone, previous)
@@ -2080,7 +2112,7 @@ def plan_package_update(ssm, standalone, options)
   previous = find_redeployment({ codedeploy: Aws::CodeDeploy::Client.new, ec2: Aws::EC2::Client.new }, MACOS_CODEDEPLOY_APPLICATION, standalone, options)
   raise(PreflightError, "No #{MACOS_CODEDEPLOY_APPLICATION} deployment to restart #{standalone.last} with") if previous.nil? && !dry_run?(options)
 
-  run_root_volume_preflight(standalone)
+  run_root_volume_preflight(standalone, 'the package update')
   check_package_healthcheck(ssm, standalone)
   previous
 end
