@@ -53,7 +53,8 @@ RSpec.describe(DeployPackages) do
     ec2.stub_responses(:describe_instances, { reservations: [{ instances: [{ instance_id: 'i-mac', state: { name: state } }] }] })
     allow(self).to(receive_messages(find_standalone_instance: standalone, find_redeployment: previous))
     allow(self).to(receive(:check_for_other_deploys))
-    allow(self).to(receive(:redeploy_latest))
+    allow(self).to(receive(:redeploy_latest)) { sent << 'redeploy' }
+    allow(self).to(receive(:reboot_standalone)) { sent << 'reboot' }
   end
 
   def outdated(*formulas)
@@ -86,7 +87,30 @@ RSpec.describe(DeployPackages) do
     it 'backs up Homebrew, upgrades, redeploys and checks the worker' do
       outdated('openssl@3', 'python@3.14')
       health('Success')
-      expect([outcome, sent]).to(eq([nil, ['deploy.rb: list the outdated Homebrew formulas', 'deploy.rb: check before the root volume replacement', 'deploy.rb: check the health check script', 'deploy.rb: back up Homebrew', 'deploy.rb: upgrade the Homebrew formulas', 'deploy.rb: health check after the package update', 'deploy.rb: remove the Homebrew backup']]))
+      expect([outcome, sent]).to(eq([nil, ['deploy.rb: list the outdated Homebrew formulas', 'deploy.rb: check before the package update', 'deploy.rb: check the health check script', 'deploy.rb: back up Homebrew', 'deploy.rb: upgrade the Homebrew formulas', 'deploy.rb: pin the Homebrew formulas', 'deploy.rb: read the boot session', 'reboot', 'redeploy', 'deploy.rb: health check after the package update', 'deploy.rb: unpin the Homebrew formulas', 'deploy.rb: remove the Homebrew backup']]))
+    end
+
+    it 'reboots the Mac with the macOS readiness commands' do
+      outdated('zlib')
+      health('Success')
+      results['deploy.rb: read the boot session'] = %w[Success 1A2B3C4D-0000-4000-8000-00000000ABCD]
+      outcome
+      expect(self).to(have_received(:reboot_standalone).with(ssm, 'i-mac', '1A2B3C4D-0000-4000-8000-00000000ABCD', MACOS_READY_COMMANDS))
+    end
+
+    it 'stops the restart before the reboot when the formulas cannot be pinned' do
+      outdated('zlib')
+      results['deploy.rb: pin the Homebrew formulas'] = ['Failed', '', 'Error: No such keg']
+      health('Success')
+      outcome
+      expect(sent.first(sent.index('deploy.rb: restore the Homebrew backup'))).not_to(include('reboot'))
+    end
+
+    it 'still succeeds when the formulas cannot be unpinned' do
+      outdated('zlib')
+      health('Success')
+      results['deploy.rb: unpin the Homebrew formulas'] = ['Failed', '', 'Error: Permission denied']
+      expect([outcome, events.map(&:first)]).to(eq([nil, %i[deploy_succeeded]]))
     end
 
     it 'reports the upgraded formulas' do
@@ -153,7 +177,14 @@ RSpec.describe(DeployPackages) do
       it 'restores the backup, restarts the worker and reports a rollback' do
         health('Failed', 'Failed', 'Success')
         error = outcome
-        expect([error.class, sent.last(3)]).to(eq([DeployErrors::RolledBack, ['deploy.rb: health check after the package update', 'deploy.rb: restore the Homebrew backup', 'deploy.rb: health check after the package update']]))
+        expect([error.class, sent.last(8)]).to(eq([DeployErrors::RolledBack, ['deploy.rb: unpin the Homebrew formulas', 'deploy.rb: restore the Homebrew backup', 'deploy.rb: pin the Homebrew formulas', 'deploy.rb: read the boot session', 'reboot', 'redeploy', 'deploy.rb: health check after the package update', 'deploy.rb: unpin the Homebrew formulas']]))
+      end
+
+      it 'pins the restored formulas so the restart cannot upgrade them again' do
+        health('Failed', 'Failed', 'Success')
+        outcome
+        after_restore = sent.drop(sent.index('deploy.rb: restore the Homebrew backup'))
+        expect(after_restore.index('deploy.rb: pin the Homebrew formulas')).to(be < after_restore.index('redeploy'))
       end
 
       it 'notifies the rollback' do
@@ -189,6 +220,22 @@ RSpec.describe(DeployPackages) do
 
     it 'skips the pinned formulas' do
       expect(MACOS_OUTDATED_COMMANDS.join("\n")).to(include('list --pinned', 'grep -qxF'))
+    end
+
+    it 'backs up and restores the whole Homebrew prefix, php.ini and the PECL extensions included' do
+      expect([MACOS_BACKUP_COMMANDS.join("\n"), MACOS_RESTORE_COMMANDS]).to(match([include('cp -cRp /opt/homebrew /opt/homebrew.deploy-rb'), include('mv /opt/homebrew.deploy-rb /opt/homebrew')]))
+    end
+
+    it 'pins only the formulas that are not pinned yet, and unpins only those' do
+      expect([MACOS_FREEZE_COMMANDS.join("\n"), MACOS_THAW_COMMANDS.join("\n")]).to(match([include('list --pinned', 'grep -qxF', 'pin < /var/db/deploy-rb.frozen-formulas'), include('unpin < /var/db/deploy-rb.frozen-formulas', 'rm -f /var/db/deploy-rb.frozen-formulas')]))
+    end
+
+    it 'keeps the pinned list out of /tmp, where the brew user could plant a symlink for root to follow' do
+      expect((MACOS_FREEZE_COMMANDS + MACOS_THAW_COMMANDS).join("\n")).not_to(include('/tmp/'))
+    end
+
+    it 'reads the macOS boot session and the CodeDeploy agent to tell a finished reboot' do
+      expect(MACOS_READY_COMMANDS).to(eq(['sysctl -n kern.bootsessionuuid', 'pgrep -qf codedeploy-agent']))
     end
 
     it 'clones Homebrew so the backup is quick and takes no space' do
@@ -232,7 +279,7 @@ RSpec.describe(DeployPackages) do
 
     it 'needs the SSM, redeploy and lock permissions only' do
       needs = DeployPermissions.required(options, load_balanced: false, building: true)
-      expect(needs).to(eq({ 'holding the deploy lock': %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter], 'updating the packages': %w[ec2:DescribeInstances ssm:GetCommandInvocation ssm:SendCommand], 'redeploying the standalone instances': needs[:'redeploying the standalone instances'], 'looking for other deploys': %w[codedeploy:ListDeployments codedeploy:ListDeploymentInstances] }))
+      expect(needs).to(eq({ 'holding the deploy lock': %w[ssm:PutParameter ssm:GetParameter ssm:DeleteParameter], 'updating the packages': %w[ec2:DescribeInstances ec2:RebootInstances ssm:DescribeInstanceInformation ssm:GetCommandInvocation ssm:SendCommand], 'redeploying the standalone instances': needs[:'redeploying the standalone instances'], 'looking for other deploys': %w[codedeploy:ListDeployments codedeploy:ListDeploymentInstances] }))
     end
 
     it 'runs the update under the deploy lock' do
