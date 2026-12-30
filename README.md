@@ -509,7 +509,7 @@ The tool will:
 3. Find all pull requests between the two tags
 4. Extract Jira issue keys from PR descriptions
 5. Update each issue to add the release fix version
-6. Open the Jira release report in your browser
+6. Print the link to the Jira release report
 
 #### Examples sync-jira-release
 

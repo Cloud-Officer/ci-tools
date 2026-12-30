@@ -345,7 +345,6 @@ Single-quoted spans, escaped `\$`, and comments are ignored; a `# shellcheck dis
 - Jira issue key extraction from PR descriptions
 - Jira release version updates
 - `install_jira_cli` / `ensure_gh_cli`: Tool bootstraps, invoked only after the arguments and environment have been validated
-- `open_release_report`: Opens the report where a browser opener exists, and reports its absence without failing the run
 
 **Functionality:**
 
@@ -355,7 +354,7 @@ Single-quoted spans, escaped `\$`, and comments are ignored; a `# shellcheck dis
 - Finds all PRs between two git tags
 - Extracts Jira issue keys from PR descriptions
 - Updates issues with fix version in Jira
-- Opens the Jira release report in a browser, tolerating a host with no `open`/`xdg-open` — every issue has already been updated by that point, so a missing opener must not report the run as failed
+- Prints the link to the Jira release report, and never opens a browser
 
 **Internal Dependencies:** None
 
