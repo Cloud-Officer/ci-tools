@@ -116,25 +116,6 @@ ensure_gh_cli() {
   fi
 }
 
-# Opens the release report where a browser opener exists. Every Jira issue has
-# already been updated by the time this runs, so a headless Linux host or a
-# minimal container with no xdg-open must not turn a fully successful run into
-# a non-zero exit.
-open_release_report() {
-  local opener="xdg-open"
-
-  if [ "$(uname -s)" == "Darwin" ]; then
-    opener="open"
-  fi
-
-  if ! command -v "${opener}" &> /dev/null; then
-    echo "No ${opener} on this host - open the URL above manually."
-    return 0
-  fi
-
-  "${opener}" "${1}" || echo "Could not open the report automatically - use the URL above."
-}
-
 # Validate input before installing anything.
 [ "$#" -eq 3 ] || usage
 
@@ -263,8 +244,6 @@ if [ ${#FAILED_ISSUES[@]} -gt 0 ]; then
 fi
 
 echo ""
-echo "Done! Opening release report for review..."
+echo "Done! Review the release report:"
 RELEASE_URL="${JIRA_BASE_URL}/projects/${JIRA_PREFIX}/versions/${RELEASE_ID}/tab/release-report-all-issues"
 echo "${RELEASE_URL}"
-
-open_release_report "${RELEASE_URL}"

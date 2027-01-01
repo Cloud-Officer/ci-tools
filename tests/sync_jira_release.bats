@@ -197,10 +197,8 @@ setup() {
   [[ "$output" != *"curl invoked"* ]]
 }
 
-@test "succeeds on a host with no xdg-open once every issue is updated" {
-  # A headless Linux box has no xdg-open. Every Jira issue has already been
-  # updated by the time the report is opened, so this must not fail the run.
-  function uname() { echo "Linux"; }
+@test "prints the release report link and never opens a browser" {
+  function uname() { echo "${FAKE_OS}"; }
 
   function jira() {
     case "${1}" in
@@ -224,22 +222,22 @@ setup() {
     esac
   }
 
-  function xdg-open() { return 127; }
-  function command() {
-    if [ "${1}" = "-v" ] && [ "${2}" = "xdg-open" ]; then return 1; fi
-    builtin command "$@"
-  }
+  function open() { echo "browser opened: $*"; }
+  function xdg-open() { echo "browser opened: $*"; }
 
-  export -f uname jira gh git xdg-open command
+  export -f uname jira gh git open xdg-open
 
   cd "${BATS_TEST_TMPDIR}"
   mkdir -p .github
   printf '[DEV-XXXX](https://x.atlassian.net/browse/DEV-XXXX)\n' > .github/pull_request_template.md
 
-  run sync-jira-release tag1 tag2 release1
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"No xdg-open on this host"* ]]
-  [[ "$output" == *"release-report-all-issues"* ]]
+  for FAKE_OS in Darwin Linux; do
+    export FAKE_OS
+    run sync-jira-release tag1 tag2 release1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"https://test.atlassian.net/projects/DEV/versions/10001/tab/release-report-all-issues"* ]]
+    [[ "$output" != *"browser opened"* ]]
+  done
 }
 
 @test "reports when the latest jira CLI version cannot be determined" {
@@ -416,12 +414,7 @@ setup() {
     esac
   }
 
-  function command() {
-    if [ "${1}" = "-v" ] && [ "${2}" = "xdg-open" ]; then return 1; fi
-    builtin command "$@"
-  }
-
-  export -f uname jira gh git command
+  export -f uname jira gh git
 
   cd "${BATS_TEST_TMPDIR}"
   mkdir -p .github
