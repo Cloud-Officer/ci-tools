@@ -391,11 +391,14 @@ Single-quoted spans, escaped `\$`, and comments are ignored; a `# shellcheck dis
 
 **Key Components:**
 
-- `fetch_gem_sha256`: Downloads the `.gem` from RubyGems over HTTParty and hashes it with `Digest::SHA256`
+- `fetch_gem`: Downloads the `.gem` from RubyGems over HTTParty
+- `required_ruby_version`: Reads the Ruby constraint from the downloaded gem, since the lockfile does not record it
+- `homebrew_target`: Maps a gem platform to its `on_macos`/`on_linux` and `on_arm`/`on_intel` blocks, or to nothing when Homebrew cannot install it (Windows, Java, musl)
+- `select_builds`: Keeps the platform gems of a name when they cover the four Homebrew targets and support the target Ruby, otherwise its source gem, and raises when neither supports it
 - `format_resource`: Emits the Homebrew `resource` block, branching on `spec.platform` to produce `on_macos`/`on_linux` and `on_arm`/`on_intel` variants
 - `default_group_dependencies`: Builds a `Bundler::Definition` from the `Gemfile`/`Gemfile.lock` pair and returns the dependencies declared in the `:default` group, so the `:development` group (rspec, rubocop, simplecov, webmock) is excluded
 - `runtime_specs`: Walks the lockfile graph outward from those default-group dependencies and returns the specs actually reached, minus `bundler`, which ships with Ruby and is never vendored. Resolving the closure needs the `Gemfile`, not just the lockfile, so a missing `Gemfile` raises rather than silently falling back to every spec
-- `run_brew_resources`: Emits one resource per spec in that runtime closure
+- `run_brew_resources`: Emits the selected builds of each gem in that runtime closure with their `Digest::SHA256` checksum; `--ruby-version` sets the target Ruby and defaults to the running one
 
 **Functionality:**
 
