@@ -531,6 +531,8 @@ sync-jira-release v2023.10.01 v2023.11.01 "November 2023 Release"
 
 Generate Homebrew formula `resource` blocks from a `Gemfile.lock`. For every runtime gem — the default-group dependencies declared in the `Gemfile` and everything they pull in, excluding development-group gems and `bundler` — it downloads the gem from rubygems.org, computes its SHA256, and prints the matching `resource` stanza — wrapping platform-specific gems in `on_macos`/`on_linux` and `on_intel`/`on_arm` blocks. Run it from a directory containing both a `Gemfile` and its `Gemfile.lock`.
 
+When the lockfile holds both a source gem and platform gems of the same name, only one kind is printed: the platform gems when they all support the target Ruby, otherwise the source gem. The command fails when the platform gems exclude that Ruby and there is no source gem. The target is the Ruby running the script unless `--ruby-version` names another.
+
 #### Examples brew-resources
 
 ```bash
@@ -539,6 +541,9 @@ brew-resources.rb
 
 # Capture them to paste into a Homebrew formula
 brew-resources.rb > resources.rb
+
+# Select gems for a formula that depends on ruby@4.1
+brew-resources.rb --ruby-version 4.1
 ```
 
 ## Contributing

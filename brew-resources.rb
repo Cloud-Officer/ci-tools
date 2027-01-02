@@ -5,14 +5,34 @@
 require 'bundler'
 require 'digest'
 require 'httparty'
+require 'rubygems/package'
+require 'stringio'
 require_relative 'lib/cli_main'
 
-def fetch_gem_sha256(spec)
+def fetch_gem(spec)
   url = "https://rubygems.org/gems/#{spec.full_name}.gem"
   response = HTTParty.get(url)
   raise("rubygems.org returned HTTP #{response.code} for #{url}: #{response.message} — #{response.body.to_s[0, 200]}") unless response.code == 200
 
-  Digest::SHA256.hexdigest(response.body)
+  response.body
+end
+
+# The lockfile does not record required_ruby_version, so it is read from the gem itself.
+def required_ruby_version(gem_body)
+  Gem::Package.new(StringIO.new(gem_body)).spec.required_ruby_version
+end
+
+# Homebrew keeps only the first resource of a given name, so a gem ships as its source build or its platform builds, never both.
+def select_builds(builds, ruby_version)
+  sources, platforms = builds.partition { |build| build[:spec].platform == 'ruby' }
+  return sources if platforms.empty?
+
+  excluded = platforms.reject { |build| required_ruby_version(build[:body]).satisfied_by?(ruby_version) }
+  return platforms if excluded.empty?
+  return sources if sources.any?
+
+  names = excluded.map { |build| build[:spec].full_name }
+  raise("no build of #{excluded.first[:spec].name} supports Ruby #{ruby_version}: #{names.join(', ')} exclude it and the lockfile has no source gem")
 end
 
 def format_resource(spec, sha256)
@@ -80,17 +100,27 @@ def runtime_specs(lockfile_path)
   reached.except('bundler').values.flatten
 end
 
-def run_brew_resources(lockfile_path = 'Gemfile.lock')
-  runtime_specs(lockfile_path).each do |spec|
-    sha256 = fetch_gem_sha256(spec)
-    format_resource(spec, sha256).each { |line| puts(line) }
+def run_brew_resources(lockfile_path = 'Gemfile.lock', ruby_version: RUBY_VERSION)
+  target = Gem::Version.new(ruby_version)
+
+  runtime_specs(lockfile_path).group_by(&:name).each_value do |specs|
+    builds = specs.map { |spec| { spec: spec, body: fetch_gem(spec) } }
+
+    select_builds(builds, target).each do |build|
+      format_resource(build[:spec], Digest::SHA256.hexdigest(build[:body])).each { |line| puts(line) }
+    end
   end
 end
 
 # :nocov:
 if __FILE__ == $PROGRAM_NAME
   CliMain.run! do
-    run_brew_resources
+    options =
+      CliMain.parse_options!(mandatory: []) do |opts|
+        opts.on('--ruby-version version', String, 'Ruby the gems must support, such as 4.1 (default: the running Ruby)')
+      end
+
+    run_brew_resources(ruby_version: options.fetch(:'ruby-version', RUBY_VERSION))
   end
 end
 # :nocov:

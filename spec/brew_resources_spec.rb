@@ -8,17 +8,16 @@ module BrewResources
 end
 
 RSpec.describe(BrewResources) do
-  describe '#fetch_gem_sha256' do
-    let(:spec)         { instance_double(Gem::Specification, full_name: 'nokogiri-1.15.2') }
-    let(:gem_url)      { 'https://rubygems.org/gems/nokogiri-1.15.2.gem'                   }
-    let(:gem_bytes)    { "fake gem bytes\n"                                                }
-    let(:expected_sha) { Digest::SHA256.hexdigest(gem_bytes)                               }
+  describe '#fetch_gem' do
+    let(:spec)      { instance_double(Gem::Specification, full_name: 'nokogiri-1.15.2') }
+    let(:gem_url)   { 'https://rubygems.org/gems/nokogiri-1.15.2.gem'                   }
+    let(:gem_bytes) { "fake gem bytes\n"                                                }
 
     context 'with a 200 response' do
       before { stub_request(:get, gem_url).to_return(status: 200, body: gem_bytes) }
 
-      it 'returns the sha256 of the response body' do
-        expect(fetch_gem_sha256(spec)).to(eq(expected_sha))
+      it 'returns the gem bytes' do
+        expect(fetch_gem(spec)).to(eq(gem_bytes))
       end
     end
 
@@ -26,7 +25,7 @@ RSpec.describe(BrewResources) do
       before { stub_request(:get, gem_url).to_return(status: 500, body: 'service unavailable') }
 
       it 'raises with the status code, URL, and body excerpt' do
-        expect { fetch_gem_sha256(spec) }
+        expect { fetch_gem(spec) }
           .to(raise_error(RuntimeError, /500.*#{Regexp.escape(gem_url)}.*service unavailable/))
       end
     end
@@ -35,9 +34,68 @@ RSpec.describe(BrewResources) do
       before { stub_request(:get, gem_url).to_return(status: 404, body: '<html>Not Found</html>') }
 
       it 'raises with the status code' do
-        expect { fetch_gem_sha256(spec) }
+        expect { fetch_gem(spec) }
           .to(raise_error(RuntimeError, /HTTP 404/))
       end
+    end
+  end
+
+  describe '#required_ruby_version' do
+    let(:gemspec) do
+      Gem::Specification.new('native', '1.0.0') do |s|
+        s.summary = 'native'
+        s.authors = ['Test']
+        s.files = []
+        s.required_ruby_version = ['>= 3.3', '< 4.1.dev']
+      end
+    end
+
+    let(:gem_body) do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, 'native.gem')
+        Gem::DefaultUserInteraction.use_ui(Gem::SilentUI.new) { Gem::Package.build(gemspec, true, false, path) }
+        File.binread(path)
+      end
+    end
+
+    it 'reads the constraint from the packaged gem' do
+      expect(required_ruby_version(gem_body)).to(eq(Gem::Requirement.new('>= 3.3', '< 4.1.dev')))
+    end
+  end
+
+  describe '#select_builds' do
+    let(:source) { { spec: instance_double(Gem::Specification, name: 'prism', full_name: 'prism-2.3.0', platform: 'ruby'), body: 'source' } }
+    let(:mac)    { platform_build('arm64-darwin')                                                                                           }
+    let(:linux)  { platform_build('x86_64-linux-gnu')                                                                                       }
+
+    before do
+      allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('>= 3.3', '< 4.1.dev')))
+    end
+
+    def platform_build(platform)
+      { spec: instance_double(Gem::Specification, name: 'prism', full_name: "prism-2.3.0-#{platform}", platform: Gem::Platform.new(platform)), body: platform }
+    end
+
+    it 'returns the source gem when there is no platform gem' do
+      expect(select_builds([source], Gem::Version.new('4.1'))).to(eq([source]))
+    end
+
+    it 'returns only the platform gems when they all support the Ruby' do
+      expect(select_builds([source, mac, linux], Gem::Version.new('4.0'))).to(eq([mac, linux]))
+    end
+
+    it 'returns only the source gem when the platform gems exclude the Ruby' do
+      expect(select_builds([source, mac, linux], Gem::Version.new('4.1'))).to(eq([source]))
+    end
+
+    it 'returns only the source gem when a single platform gem excludes the Ruby' do
+      allow(self).to(receive(:required_ruby_version).with('arm64-darwin').and_return(Gem::Requirement.new('>= 3.3')))
+      expect(select_builds([source, mac, linux], Gem::Version.new('4.1'))).to(eq([source]))
+    end
+
+    it 'raises naming the gems when they exclude the Ruby and there is no source gem' do
+      expect { select_builds([mac, linux], Gem::Version.new('4.1')) }
+        .to(raise_error(RuntimeError, /no build of prism supports Ruby 4\.1: prism-2\.3\.0-arm64-darwin, prism-2\.3\.0-x86_64-linux-gnu/))
     end
   end
 
@@ -87,12 +145,34 @@ RSpec.describe(BrewResources) do
         BUNDLED WITH
            2.5.0
       LOCK
-      allow(self).to(receive(:fetch_gem_sha256).and_return('deadbeef' * 8))
+      allow(self).to(receive(:fetch_gem).and_return('gem bytes'))
     end
 
     it 'prints a Homebrew resource block for a default-group gem' do
       expect { run_brew_resources(lockfile_path) }
         .to(output(/resource 'example' do/).to_stdout)
+    end
+
+    it 'prints the sha256 of the downloaded gem' do
+      expect { run_brew_resources(lockfile_path) }
+        .to(output(/sha256 '#{Digest::SHA256.hexdigest('gem bytes')}'/).to_stdout)
+    end
+
+    context 'when a gem is locked as a source and a platform build' do
+      before do
+        File.write(lockfile_path, File.read(lockfile_path).sub("    example (1.2.3)\n", "    example (1.2.3)\n    example (1.2.3-arm64-darwin)\n"))
+        allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('< 4.1.dev')))
+      end
+
+      it 'prints one source resource for a Ruby the platform build excludes' do
+        expect { run_brew_resources(lockfile_path, ruby_version: '4.1') }
+          .to(output(/\A  resource 'example' do\n.*example-1\.2\.3\.gem'\n.*\n  end\n\n\z/).to_stdout)
+      end
+
+      it 'prints only the platform resource for a Ruby it supports' do
+        expect { run_brew_resources(lockfile_path, ruby_version: '4.0') }
+          .to(output(/\A  on_macos do\n(?!.*example-1\.2\.3\.gem).*example-1\.2\.3-arm64-darwin\.gem/m).to_stdout)
+      end
     end
 
     it 'omits development-group gems' do
