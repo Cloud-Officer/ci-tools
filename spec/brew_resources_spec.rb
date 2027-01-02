@@ -63,39 +63,79 @@ RSpec.describe(BrewResources) do
     end
   end
 
+  describe '#homebrew_target' do
+    [
+      ['arm64-darwin', %w[on_macos on_arm]],
+      ['x86_64-darwin', %w[on_macos on_intel]],
+      ['aarch64-linux-gnu', %w[on_linux on_arm]],
+      ['x86_64-linux', %w[on_linux on_intel]],
+      ['x86_64-linux-musl', nil],
+      ['x64-mingw-ucrt', nil],
+      ['java', nil]
+    ].each do |platform, target|
+      it "maps #{platform} to #{target.inspect}" do
+        expect(homebrew_target(Gem::Platform.new(platform))).to(eq(target))
+      end
+    end
+  end
+
   describe '#select_builds' do
-    let(:source) { { spec: instance_double(Gem::Specification, name: 'prism', full_name: 'prism-2.3.0', platform: 'ruby'), body: 'source' } }
-    let(:mac)    { platform_build('arm64-darwin')                                                                                           }
-    let(:linux)  { platform_build('x86_64-linux-gnu')                                                                                       }
+    let(:source) { build('ruby') }
+    let(:native) { %w[arm64-darwin x86_64-darwin aarch64-linux-gnu x86_64-linux-gnu].map { |p| build(p) } }
 
     before do
       allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('>= 3.3', '< 4.1.dev')))
+      allow(self).to(receive(:required_ruby_version).with('ruby').and_return(Gem::Requirement.new('>= 2.7')))
     end
 
-    def platform_build(platform)
-      { spec: instance_double(Gem::Specification, name: 'prism', full_name: "prism-2.3.0-#{platform}", platform: Gem::Platform.new(platform)), body: platform }
+    def build(name)
+      platform = name == 'ruby' ? name : Gem::Platform.new(name)
+      { spec: instance_double(Gem::Specification, name: 'prism', full_name: "prism-2.3.0-#{name}", platform: platform), body: name }
+    end
+
+    def select(builds, version)
+      select_builds(builds, Gem::Version.new(version))
     end
 
     it 'returns the source gem when there is no platform gem' do
-      expect(select_builds([source], Gem::Version.new('4.1'))).to(eq([source]))
+      expect(select([source], '4.1')).to(eq([source]))
     end
 
-    it 'returns only the platform gems when they all support the Ruby' do
-      expect(select_builds([source, mac, linux], Gem::Version.new('4.0'))).to(eq([mac, linux]))
+    it 'returns only the platform gems when they cover every target and support the Ruby' do
+      expect(select([source, *native], '4.0')).to(eq(native))
     end
 
     it 'returns only the source gem when the platform gems exclude the Ruby' do
-      expect(select_builds([source, mac, linux], Gem::Version.new('4.1'))).to(eq([source]))
+      expect(select([source, *native], '4.1')).to(eq([source]))
     end
 
     it 'returns only the source gem when a single platform gem excludes the Ruby' do
-      allow(self).to(receive(:required_ruby_version).with('arm64-darwin').and_return(Gem::Requirement.new('>= 3.3')))
-      expect(select_builds([source, mac, linux], Gem::Version.new('4.1'))).to(eq([source]))
+      allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('>= 2.7')))
+      allow(self).to(receive(:required_ruby_version).with('arm64-darwin').and_return(Gem::Requirement.new('< 4.1.dev')))
+      expect(select([source, *native], '4.1')).to(eq([source]))
     end
 
-    it 'raises naming the gems when they exclude the Ruby and there is no source gem' do
-      expect { select_builds([mac, linux], Gem::Version.new('4.1')) }
-        .to(raise_error(RuntimeError, /no build of prism supports Ruby 4\.1: prism-2\.3\.0-arm64-darwin, prism-2\.3\.0-x86_64-linux-gnu/))
+    it 'returns the source gem when the platform gems miss a target' do
+      expect(select([source, native.first], '4.0')).to(eq([source]))
+    end
+
+    it 'keeps an incomplete set of platform gems when there is no source gem' do
+      expect(select([native.first], '4.0')).to(eq([native.first]))
+    end
+
+    it 'ignores platforms Homebrew cannot install' do
+      foreign = %w[java x64-mingw-ucrt x86_64-linux-musl].map { |p| build(p) }
+      expect(select([*native, *foreign], '4.0')).to(eq(native))
+    end
+
+    it 'raises naming the gems when the platform gems exclude the Ruby and there is no source gem' do
+      expect { select(native.first(2), '4.1') }
+        .to(raise_error(RuntimeError, /cannot vendor prism for Ruby 4\.1.*prism-2\.3\.0-arm64-darwin, prism-2\.3\.0-x86_64-darwin/))
+    end
+
+    it 'raises when the source gem excludes the Ruby too' do
+      expect { select([source, *native], '2.6') }
+        .to(raise_error(RuntimeError, /cannot vendor prism for Ruby 2\.6/))
     end
   end
 
@@ -145,7 +185,7 @@ RSpec.describe(BrewResources) do
         BUNDLED WITH
            2.5.0
       LOCK
-      allow(self).to(receive(:fetch_gem).and_return('gem bytes'))
+      allow(self).to(receive_messages(fetch_gem: 'gem bytes', required_ruby_version: Gem::Requirement.default))
     end
 
     it 'prints a Homebrew resource block for a default-group gem' do
@@ -158,20 +198,24 @@ RSpec.describe(BrewResources) do
         .to(output(/sha256 '#{Digest::SHA256.hexdigest('gem bytes')}'/).to_stdout)
     end
 
-    context 'when a gem is locked as a source and a platform build' do
+    context 'when a gem is locked as a source and platform builds' do
       before do
-        File.write(lockfile_path, File.read(lockfile_path).sub("    example (1.2.3)\n", "    example (1.2.3)\n    example (1.2.3-arm64-darwin)\n"))
-        allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('< 4.1.dev')))
+        platforms = %w[aarch64-linux arm64-darwin x86_64-darwin x86_64-linux].map { |platform| "    example (1.2.3-#{platform})\n" }
+        File.write(lockfile_path, File.read(lockfile_path).sub("    example (1.2.3)\n") { |line| line + platforms.join })
+        allow(self).to(receive(:required_ruby_version).and_return(Gem::Requirement.new('>= 2.7')))
       end
 
-      it 'prints one source resource for a Ruby the platform build excludes' do
+      it 'prints only the platform resources when they support the Ruby' do
+        expect { run_brew_resources(lockfile_path, ruby_version: '4.0') }
+          .to(output(/\A  on_linux do\n(?!.*example-1\.2\.3\.gem).*example-1\.2\.3-x86_64-linux\.gem/m).to_stdout)
+      end
+
+      it 'prints only the source resource when a platform build excludes the Ruby' do
+        allow(self).to(receive(:fetch_gem)) { |spec| spec.platform.to_s }
+        allow(self).to(receive(:required_ruby_version).with('arm64-darwin').and_return(Gem::Requirement.new('< 4.1.dev')))
+
         expect { run_brew_resources(lockfile_path, ruby_version: '4.1') }
           .to(output(/\A  resource 'example' do\n.*example-1\.2\.3\.gem'\n.*\n  end\n\n\z/).to_stdout)
-      end
-
-      it 'prints only the platform resource for a Ruby it supports' do
-        expect { run_brew_resources(lockfile_path, ruby_version: '4.0') }
-          .to(output(/\A  on_macos do\n(?!.*example-1\.2\.3\.gem).*example-1\.2\.3-arm64-darwin\.gem/m).to_stdout)
       end
     end
 
@@ -226,7 +270,7 @@ RSpec.describe(BrewResources) do
     end
 
     context 'with darwin arm64 platform' do
-      let(:platform) { instance_double(Gem::Platform, os: 'darwin', cpu: 'arm64') }
+      let(:platform) { Gem::Platform.new('arm64-darwin') }
       let(:spec)   { instance_double(Gem::Specification, name: 'nokogiri', full_name: 'nokogiri-1.15.2-arm64-darwin', platform: platform) }
       let(:sha256) { 'xyz789'                                                                                                             }
       let(:lines)  { format_resource(spec, sha256)                                                                                        }
@@ -240,7 +284,7 @@ RSpec.describe(BrewResources) do
     end
 
     context 'with darwin x86_64 platform' do
-      let(:platform) { instance_double(Gem::Platform, os: 'darwin', cpu: 'x86_64') }
+      let(:platform) { Gem::Platform.new('x86_64-darwin') }
       let(:spec)   { instance_double(Gem::Specification, name: 'nokogiri', full_name: 'nokogiri-1.15.2-x86_64-darwin', platform: platform) }
       let(:sha256) { 'intel123'                                                                                                            }
       let(:lines)  { format_resource(spec, sha256)                                                                                         }
@@ -252,7 +296,7 @@ RSpec.describe(BrewResources) do
     end
 
     context 'with linux platform' do
-      let(:platform) { instance_double(Gem::Platform, os: 'linux', cpu: 'x86_64') }
+      let(:platform) { Gem::Platform.new('x86_64-linux') }
       let(:spec)   { instance_double(Gem::Specification, name: 'nokogiri', full_name: 'nokogiri-1.15.2-x86_64-linux', platform: platform) }
       let(:sha256) { 'linux123'                                                                                                           }
       let(:lines)  { format_resource(spec, sha256)                                                                                        }
@@ -263,7 +307,7 @@ RSpec.describe(BrewResources) do
     end
 
     context 'with linux arm64 platform' do
-      let(:platform) { instance_double(Gem::Platform, os: 'linux', cpu: 'aarch64') }
+      let(:platform) { Gem::Platform.new('aarch64-linux') }
       let(:spec)   { instance_double(Gem::Specification, name: 'nokogiri', full_name: 'nokogiri-1.15.2-aarch64-linux', platform: platform) }
       let(:sha256) { 'linuxarm123'                                                                                                         }
       let(:lines)  { format_resource(spec, sha256)                                                                                         }

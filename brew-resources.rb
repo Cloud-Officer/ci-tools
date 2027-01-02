@@ -9,6 +9,9 @@ require 'rubygems/package'
 require 'stringio'
 require_relative 'lib/cli_main'
 
+# macOS and Linux, each on Intel and ARM.
+HOMEBREW_TARGET_COUNT = 4
+
 def fetch_gem(spec)
   url = "https://rubygems.org/gems/#{spec.full_name}.gem"
   response = HTTParty.get(url)
@@ -22,17 +25,35 @@ def required_ruby_version(gem_body)
   Gem::Package.new(StringIO.new(gem_body)).spec.required_ruby_version
 end
 
+def homebrew_target(platform)
+  return if platform == 'ruby' || platform.version == 'musl'
+
+  os =
+    case platform.os
+    when 'darwin' then 'on_macos'
+    when 'linux' then 'on_linux'
+    end
+
+  cpu =
+    case platform.cpu
+    when 'x86_64' then 'on_intel'
+    when 'arm64', 'aarch64' then 'on_arm'
+    end
+
+  [os, cpu] if os && cpu
+end
+
 # Homebrew keeps only the first resource of a given name, so a gem ships as its source build or its platform builds, never both.
 def select_builds(builds, ruby_version)
-  sources, platforms = builds.partition { |build| build[:spec].platform == 'ruby' }
-  return sources if platforms.empty?
+  sources, others = builds.partition { |build| build[:spec].platform == 'ruby' }
+  platforms = others.select { |build| homebrew_target(build[:spec].platform) }
+  targets = platforms.map { |build| homebrew_target(build[:spec].platform) }
+  candidates = platforms.any? && (sources.empty? || targets.uniq.size == HOMEBREW_TARGET_COUNT) ? [platforms, sources] : [sources]
+  selected = candidates.find { |group| group.any? && group.all? { |build| required_ruby_version(build[:body]).satisfied_by?(ruby_version) } }
+  return selected if selected
 
-  excluded = platforms.reject { |build| required_ruby_version(build[:body]).satisfied_by?(ruby_version) }
-  return platforms if excluded.empty?
-  return sources if sources.any?
-
-  names = excluded.map { |build| build[:spec].full_name }
-  raise("no build of #{excluded.first[:spec].name} supports Ruby #{ruby_version}: #{names.join(', ')} exclude it and the lockfile has no source gem")
+  names = builds.map { |build| build[:spec].full_name }
+  raise("cannot vendor #{builds.first[:spec].name} for Ruby #{ruby_version}: no usable set of builds among #{names.join(', ')}")
 end
 
 def format_resource(spec, sha256)
@@ -43,20 +64,7 @@ def format_resource(spec, sha256)
     lines << "    url 'https://rubygems.org/gems/#{spec.full_name}.gem'"
     lines << "    sha256 '#{sha256}'"
   else
-    os =
-      case spec.platform.os
-      when /darwin/
-        'on_macos'
-      else
-        'on_linux'
-      end
-
-    cpu =
-      if spec.platform.cpu == 'x86_64'
-        'on_intel'
-      else
-        'on_arm'
-      end
+    os, cpu = homebrew_target(spec.platform)
 
     lines << "  #{os} do"
     lines << "    #{cpu} do"
